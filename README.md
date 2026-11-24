@@ -1,0 +1,68 @@
+# Vinspo (ig-moodboard)
+
+Save TikTok / Instagram / Facebook videos, break them into shots, annotate them, and track your own
+Instagram analytics. Three images: `backend` (Express API + yt-dlp/ffmpeg pipeline), `frontend`
+(nginx + React), `mcp` (read-only analytics MCP server).
+
+## Local development
+
+```bash
+npm run install:all
+npm run dev
+```
+
+Or with containers (builds from source):
+
+```bash
+cp .env.example .env
+docker compose -f docker-compose.dev.yml up --build
+```
+
+Backend tests: `npm test --prefix backend`.
+
+## How downloads are throttled
+
+Everything that talks to a platform goes through `backend/src/services/platformGuard.js`:
+
+- **Paced queue.** One job at a time per platform with a randomised gap (45–90 s for background
+  work such as retries, startup recovery, syncs and "Retry all"; 5–10 s for a video you just
+  added). A restart re-queues unfinished and failed videos into this queue. It never fires them at once.
+- **Circuit breaker.** If a platform answers "IP blocked" (6 h), rate-limits (30 min), or fails
+  5 times in a row (1 h), all requests to it stop. The cooldown doubles on each repeat, up to 24 h,
+  and is stored in `data/platform-guard.json` so restarts don't reset it. After the cooldown one
+  request goes out as a probe; if it works, normal service resumes.
+- Settings → Downloads shows each platform's state, with manual Pause / Resume.
+
+Tune with `DOWNLOAD_GAP_SECONDS` / `DOWNLOAD_USER_GAP_SECONDS` (see `.env.example`).
+
+## Updating yt-dlp
+
+The version is pinned in `backend/Dockerfile` (`ARG YT_DLP_VERSION`). Extractors for TikTok and
+Instagram break often, so when downloads start failing, bump that line first. CI checks the built
+image contains exactly the pinned version and that `--impersonate` still has a Chrome target.
+
+## Deploy
+
+Deploys are pull-based. This repo only builds and publishes images; it never touches the server.
+
+1. A push to `main` runs `.github/workflows/docker-build.yml` on GitHub-hosted runners:
+   unit tests → build each image and wait for its `HEALTHCHECK` to report healthy → push
+   `ghcr.io/reubenmade/ig-moodboard-{backend,frontend,mcp}` as `:latest` and `:sha-<short sha>`.
+   If any test or any image's health check fails, nothing is pushed.
+2. The homeserver's deploy-agent polls `:latest` every minute. On a new digest it runs
+   `docker compose up -d` for the `vinspo` stack, waits for every container to be healthy, and
+   rolls back to the previous image if they aren't.
+
+**Merging to `main` is deploying.**
+
+Things that follow from that:
+
+- **Production compose is not here.** It lives in `reubenmade/homeserver` under
+  `/opt/stacks/vinspo/`. `docker-compose.dev.yml` is for local use only. A change that needs a new
+  service, port, volume or env var needs a matching change there.
+- **Env vars.** CI can't write the server's `.env`. Keep `.env.example` complete, and add any new
+  variable on the server *before* merging the change that needs it.
+- **Rollback restores the image, not the data.** The previous image will start against whatever
+  the new one wrote, so schema and file-format changes must be additive.
+- **Health checks must stay truthful.** Each image has a `HEALTHCHECK` in its Dockerfile; a check
+  that fails on a good image causes a rollback loop.

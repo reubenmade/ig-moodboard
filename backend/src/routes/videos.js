@@ -18,7 +18,9 @@ import {
   VIDEOS_DIR,
 } from '../services/storage.js';
 import { extractFrameAtTime, detectShots } from '../services/shotDetector.js';
-import { getVideoDuration, getVideoMetadata } from '../services/downloader.js';
+import { getVideoDuration, getVideoMetadata, platformForUrl } from '../services/downloader.js';
+import { enqueue } from '../services/platformGuard.js';
+import { isPermanentError } from '../services/errorClass.js';
 import { canonicalizeUrl, extractAccountFromUrl } from '../services/canonicalize.js';
 import { getNotesForVideo, getVideoIdsInNotes, upsertAccount, getIgMediaByManifestId, getMediaInsightHistory } from '../services/db.js';
 import { downloadAndProcess } from '../services/pipeline.js';
@@ -181,39 +183,58 @@ router.post('/', async (req, res) => {
   };
   await writeManifest(id, manifest);
 
-  // Fire-and-forget
-  downloadAndProcess(id, url);
+  // Fire-and-forget — the user just asked for this one, so it jumps the queue
+  downloadAndProcess(id, url, 0, { priority: 'user' });
 
   res.status(201).json({ id, status: 'pending', existing: false });
 });
 
-// POST /api/videos/refresh-all-stats — bulk re-fetch metadata for all ready videos
+// POST /api/videos/retry-failed — re-queue every failed download that could still succeed.
+// Goes into the paced background queue; permanently-gone videos are skipped.
+router.post('/retry-failed', async (req, res) => {
+  const manifests = await listManifests();
+  const failed = manifests.filter((m) => m.status === 'error' && m.url);
+  let queued = 0;
+  let skippedPermanent = 0;
+  for (const m of failed) {
+    if (isPermanentError(m.error)) { skippedPermanent++; continue; }
+    const manifest = await readManifest(m.id);
+    manifest.status = 'pending';
+    manifest.error = null;
+    delete manifest.retryCount;
+    delete manifest.nextRetryAt;
+    await writeManifest(m.id, manifest);
+    downloadAndProcess(m.id, m.url);
+    queued++;
+  }
+  res.json({ queued, skippedPermanent });
+});
+
+// POST /api/videos/refresh-all-stats — bulk re-fetch metadata for all ready videos.
+// Each fetch is a paced background job (shared with downloads, so the combined
+// request rate per platform stays bounded); the response returns straight away.
 router.post('/refresh-all-stats', async (req, res) => {
   const manifests = await listManifests();
   const targets = manifests.filter((m) => m.status === 'ready' && m.url != null);
-  let done = 0;
-  let failed = 0;
   for (const m of targets) {
-    try {
-      const meta = await getVideoMetadata(m.url);
-      if (meta) {
+    enqueue({
+      key: `stats:${m.id}`,
+      platform: platformForUrl(m.url),
+      run: async () => {
+        const meta = await getVideoMetadata(m.url);
         const manifest = await readManifest(m.id);
-        if (meta.title) manifest.title = meta.title;
-        manifest.stats = meta.stats;
-        manifest.statsError = false;
+        if (meta) {
+          if (meta.title) manifest.title = meta.title;
+          manifest.stats = meta.stats;
+          manifest.statsError = false;
+        } else {
+          manifest.statsError = true;
+        }
         await writeManifest(m.id, manifest);
-        done++;
-      } else {
-        const manifest = await readManifest(m.id);
-        manifest.statsError = true;
-        await writeManifest(m.id, manifest);
-        failed++;
-      }
-    } catch {
-      failed++;
-    }
+      },
+    });
   }
-  res.json({ total: targets.length, done, failed });
+  res.json({ total: targets.length, queued: targets.length });
 });
 
 // GET /api/videos — list all
@@ -353,8 +374,10 @@ router.post('/:id/retry', async (req, res) => {
     // Reset status so UI shows it's working again
     manifest.status = 'pending';
     manifest.error = null;
+    delete manifest.retryCount;
+    delete manifest.nextRetryAt;
     await writeManifest(req.params.id, manifest);
-    downloadAndProcess(req.params.id, manifest.url);
+    downloadAndProcess(req.params.id, manifest.url, 0, { priority: 'user' });
     res.json({ id: manifest.id, status: 'pending' });
   } catch {
     res.status(404).json({ error: 'Video not found' });

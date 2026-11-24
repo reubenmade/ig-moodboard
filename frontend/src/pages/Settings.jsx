@@ -228,35 +228,47 @@ function RetryFailedSection() {
   const [statsState, setStatsState] = useState('idle'); // idle | running | done
   const [statsCounts, setStatsCounts] = useState({ total: 0, done: 0, failed: 0 });
 
+  const [platforms, setPlatforms] = useState({});
+
+  async function loadPlatforms() {
+    try {
+      setPlatforms(await fetch('/api/settings/platforms').then((r) => r.json()));
+    } catch { /* ignore */ }
+  }
+
+  useEffect(() => {
+    loadPlatforms();
+    const t = setInterval(loadPlatforms, 15000);
+    return () => clearInterval(t);
+  }, []);
+
+  async function setPaused(platform, paused) {
+    await fetch(`/api/settings/platforms/${platform}/${paused ? 'pause' : 'resume'}`, { method: 'POST' });
+    loadPlatforms();
+  }
+
   async function handleRetryAll() {
     setRetryState('running');
-    const res = await fetch('/api/videos');
-    const videos = await res.json();
-    const failed = videos.filter((v) => v.status === 'error');
-    setRetryCounts({ total: failed.length, done: 0 });
-
-    for (let i = 0; i < failed.length; i++) {
-      await fetch(`/api/videos/${failed[i].id}/retry`, { method: 'POST' });
-      setRetryCounts({ total: failed.length, done: i + 1 });
+    try {
+      const result = await fetch('/api/videos/retry-failed', { method: 'POST' }).then((r) => r.json());
+      setRetryCounts({ total: result.queued, done: result.queued, skipped: result.skippedPermanent });
+    } catch {
+      setRetryCounts({ total: 0, done: 0, skipped: 0 });
     }
     setRetryState('done');
+    loadPlatforms();
   }
 
   async function handlePullAllStats() {
     setStatsState('running');
-    // Get total count to show in progress
-    const res = await fetch('/api/videos');
-    const videos = await res.json();
-    const total = videos.filter((v) => v.status === 'ready' && v.url).length;
-    setStatsCounts({ total, done: 0, failed: 0 });
-
     try {
       const result = await fetch('/api/videos/refresh-all-stats', { method: 'POST' }).then((r) => r.json());
-      setStatsCounts({ total: result.total, done: result.done, failed: result.failed });
+      setStatsCounts({ total: result.total, done: 0, failed: 0 });
     } catch {
-      setStatsCounts((c) => ({ ...c, failed: c.total }));
+      setStatsCounts({ total: 0, done: 0, failed: 0 });
     }
     setStatsState('done');
+    loadPlatforms();
   }
 
   const btnStyle = (running) => ({
@@ -291,11 +303,12 @@ function RetryFailedSection() {
             disabled={retryState === 'running'}
             style={btnStyle(retryState === 'running')}
           >
-            {retryState === 'running' ? `Retrying… (${retryCounts.done}/${retryCounts.total})` : 'Retry All Failed Downloads'}
+            {retryState === 'running' ? 'Queueing…' : 'Retry All Failed Downloads'}
           </button>
           {retryState === 'done' && (
             <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#666' }}>
               Queued {retryCounts.total} download{retryCounts.total !== 1 ? 's' : ''}
+              {retryCounts.skipped ? ` · skipped ${retryCounts.skipped} that no longer exist` : ''}
             </span>
           )}
         </div>
@@ -311,10 +324,30 @@ function RetryFailedSection() {
           </button>
           {statsState === 'done' && (
             <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#666' }}>
-              Updated {statsCounts.done}/{statsCounts.total}
+              Queued {statsCounts.total} — runs slowly in the background
             </span>
           )}
         </div>
+        {['tiktok', 'instagram', 'facebook'].map((name) => {
+          const p = platforms[name] || { paused: false, queued: 0, running: false };
+          return (
+            <div key={name} style={{ display: 'flex', alignItems: 'center', gap: '12px', fontFamily: 'var(--font-mono)', fontSize: '10px' }}>
+              <span style={{ width: '80px', textTransform: 'uppercase', letterSpacing: '0.08em' }}>{name}</span>
+              <span style={{ flex: 1, color: p.paused ? 'red' : '#666' }}>
+                {p.paused
+                  ? `Paused until ${new Date(p.pausedUntil).toLocaleString()} (${p.reason})`
+                  : p.running ? 'Working' : 'Idle'}
+                {` · ${p.queued} queued`}
+              </span>
+              <button
+                onClick={() => setPaused(name, !p.paused)}
+                style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', background: 'none', border: 'var(--border)', padding: '4px 10px', cursor: 'pointer' }}
+              >
+                {p.paused ? 'Resume' : 'Pause 24h'}
+              </button>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

@@ -69,16 +69,14 @@ app.use('/api/analytics', analyticsRouter);
 app.listen(PORT, async () => {
   console.log(`Backend running on http://localhost:${PORT}`);
 
-  // Auto-retry any videos stuck in pending/processing from a previous session
+  // Re-queue videos left in pending/processing by the previous run. They go
+  // into the paced queue (one at a time per platform), not out all at once.
   try {
     const manifests = await listManifests();
-    const stuck = manifests.filter((m) => m.status === 'pending' || m.status === 'processing');
+    const stuck = manifests.filter((m) => (m.status === 'pending' || m.status === 'processing') && m.url);
     if (stuck.length > 0) {
-      console.log(`[startup] Auto-retrying ${stuck.length} stuck video(s)…`);
-      for (const m of stuck) {
-        console.log(`  ↻ ${m.id} (${m.status}) — ${m.url}`);
-        downloadAndProcess(m.id, m.url);
-      }
+      console.log(`[startup] Re-queueing ${stuck.length} unfinished video(s) (paced)`);
+      for (const m of stuck) downloadAndProcess(m.id, m.url, m.retryCount ?? 0);
     }
   } catch (err) {
     console.error('[startup] Auto-retry scan failed:', err.message);
