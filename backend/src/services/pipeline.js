@@ -1,12 +1,31 @@
 import { readManifest, writeManifest, videoFile, framesDir } from './storage.js';
-import { downloadVideo, getVideoDuration, getVideoMetadata, downloadCarousel } from './downloader.js';
+import { downloadVideo, getVideoDuration, downloadCarousel, platformForUrl } from './downloader.js';
 import { detectShots } from './shotDetector.js';
 import { upsertAccount } from './db.js';
 import { extractAccountFromUrl } from './canonicalize.js';
-import { scheduleRetry, isPermanentError } from './retryQueue.js';
+import { scheduleRetry } from './retryQueue.js';
+import { isPermanentError } from './errorClass.js';
+import { enqueue, pausedUntil } from './platformGuard.js';
 import { transcribeVideo } from './transcriber.js';
 
-export async function downloadAndProcess(id, url, retryCount = 0, options = {}) {
+/**
+ * Queue a video for download + processing. Returns immediately-ish: the job
+ * runs when the platform guard lets it (one at a time per platform, spaced out,
+ * and not at all while the platform is paused).
+ *
+ * options.priority: 'user' for something the user just asked for (short gap),
+ * 'background' (default) for retries, startup recovery, syncs and bulk actions.
+ */
+export function downloadAndProcess(id, url, retryCount = 0, options = {}) {
+  return enqueue({
+    key: `video:${id}`,
+    platform: platformForUrl(url),
+    priority: options.priority === 'user' ? 'user' : 'background',
+    run: () => processVideo(id, url, retryCount, options),
+  });
+}
+
+async function processVideo(id, url, retryCount, options) {
   const { autoTranscribe = false } = options;
   try {
     const vFile = videoFile(id);
@@ -17,8 +36,9 @@ export async function downloadAndProcess(id, url, retryCount = 0, options = {}) 
     manifest.error = null;
     await writeManifest(id, manifest);
 
-    // Fetch metadata first (title, stats, account) — fast, no download
-    const meta = await getVideoMetadata(url);
+    // Download. Metadata (title, stats, account) comes back from the same
+    // yt-dlp run, so each video costs one extraction rather than two.
+    const meta = await downloadVideo(url, vFile);
     if (meta) {
       manifest = await readManifest(id);
       manifest.title = meta.title || manifest.title || '';
@@ -51,9 +71,6 @@ export async function downloadAndProcess(id, url, retryCount = 0, options = {}) 
       manifest.statsError = true;
       await writeManifest(id, manifest);
     }
-
-    // Download
-    await downloadVideo(url, vFile);
 
     // Get duration
     const duration = await getVideoDuration(vFile);
@@ -117,6 +134,24 @@ export async function downloadAndProcess(id, url, retryCount = 0, options = {}) 
         } catch { /* ignore */ }
         return;
       }
+    }
+
+    // The platform is paused — either this job's failure tripped the breaker
+    // or a pause was set while it ran. Park it without spending a retry; the
+    // queue holds it until the pause lifts.
+    const platform = platformForUrl(url);
+    const until = platform ? pausedUntil(platform) : 0;
+    if (until) {
+      console.warn(`[pipeline] ${id}: ${platform} is paused — parked until ${new Date(until).toISOString()}`);
+      try {
+        const manifest = await readManifest(id);
+        manifest.status = 'error';
+        manifest.error = `${platform} is blocking or rate-limiting this server. Downloads are paused and will resume automatically. (${err.message.slice(0, 200)})`;
+        manifest.retryCount = retryCount;
+        manifest.nextRetryAt = new Date(until).toISOString();
+        await writeManifest(id, manifest);
+      } catch { /* ignore */ }
+      return { requeue: true };
     }
 
     console.error(`[pipeline error] ${id}:`, err.message);

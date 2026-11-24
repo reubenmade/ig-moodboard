@@ -5,6 +5,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { randomUUID } from 'crypto';
 import { getCookies } from './db.js';
+import { assertNotPaused, reportSuccess, reportError } from './platformGuard.js';
+import { classifyBlock } from './errorClass.js';
 
 // Parse Netscape cookies.txt → { name: value } map
 function parseCookiesTxt(txt) {
@@ -49,6 +51,9 @@ export function clearCookieStatus(platform) {
  */
 function needsCookies(err) {
   const msg = err.message;
+  // An IP block is not a login problem. Retrying with the account's cookies
+  // doubles the traffic and ties the logged-in account to the blocked IP.
+  if (classifyBlock(msg) === 'ip-block') return false;
   return (
     msg.includes('HTTP Error 403') ||
     msg.includes('rate-limit reached or login required') ||
@@ -56,8 +61,6 @@ function needsCookies(err) {
     msg.includes('login page') ||
     msg.includes('unavailable for certain audiences') ||
     msg.includes('may be inappropriate') ||
-    msg.includes('blocked') ||
-    msg.includes('your IP') ||
     msg.includes('empty media response') ||
     msg.includes('cookies-from-browser')
   );
@@ -84,7 +87,8 @@ function runProcess(cmd, args) {
   });
 }
 
-function platformForUrl(url) {
+export function platformForUrl(url) {
+  if (!url) return null;
   if (url.includes('tiktok.com')) return 'tiktok';
   if (url.includes('instagram.com')) return 'instagram';
   if (url.includes('facebook.com')) return 'facebook';
@@ -101,9 +105,29 @@ function platformForUrl(url) {
 const isImpersonateUnavailable = (err) =>
   /Impersonate target .* is not available/i.test(err.message);
 
+/**
+ * Every yt-dlp call that touches a platform goes through here, so this is where
+ * the platform guard is enforced: no request leaves while a platform is paused,
+ * and every outcome is reported so the guard can pause on block / rate-limit.
+ */
 async function withCookieArgs(url, fn) {
   const platform = platformForUrl(url);
-  const impersonateArgs = platform ? ['--impersonate', 'Chrome-133'] : [];
+  if (!platform) return attemptWithCookieFallback(url, null, fn);
+  assertNotPaused(platform);
+  try {
+    const result = await attemptWithCookieFallback(url, platform, fn);
+    reportSuccess(platform);
+    return result;
+  } catch (err) {
+    reportError(platform, err.message);
+    throw err;
+  }
+}
+
+async function attemptWithCookieFallback(url, platform, fn) {
+  // Generic "chrome" picks the newest Chrome target this curl_cffi build has,
+  // so a yt-dlp / curl_cffi upgrade can't leave us pointing at a removed one.
+  const impersonateArgs = platform ? ['--impersonate', 'chrome'] : [];
 
   // First attempt: no cookies, impersonate Chrome
   try {
@@ -113,7 +137,7 @@ async function withCookieArgs(url, fn) {
   } catch (err) {
     // If this yt-dlp build doesn't support the impersonate target, retry without it
     if (isImpersonateUnavailable(err)) {
-      console.warn('[downloader] Chrome-133 impersonation unavailable — retrying without --impersonate');
+      console.warn('[downloader] Chrome impersonation unavailable — retrying without --impersonate');
       try {
         const result = await fn([]);
         if (platform) clearCookieStatus(platform);
@@ -222,22 +246,35 @@ export async function downloadCarousel(url, framesDir) {
   return shots;
 }
 
+/**
+ * Download a video and return its metadata from the same yt-dlp run.
+ * One extraction per video instead of two (a separate --dump-json pass followed
+ * by the download) halves the requests each video costs us with the platform.
+ * Metadata is null if yt-dlp's JSON couldn't be parsed; the download still counts.
+ */
 export async function downloadVideo(url, outputPath) {
   // FB Ad Library URLs are playlists (one ad = multiple creatives); grab just the first.
   const playlistArgs = url.includes('facebook.com/ads/library')
     ? ['--playlist-items', '1']
     : ['--no-playlist'];
-  await withCookieArgs(url, (cookieArgs) =>
+  const { stdout } = await withCookieArgs(url, (cookieArgs) =>
     runProcess('yt-dlp', [
       ...cookieArgs,
       '-f', 'mp4/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
       '--merge-output-format', 'mp4',
       ...playlistArgs,
       '--max-filesize', '500m',
+      '--dump-json', '--no-simulate',
       '-o', outputPath,
       url,
     ])
   );
+  try {
+    return normalizeMetadata(JSON.parse(stdout.trim().split('\n')[0]), url);
+  } catch (err) {
+    console.warn('[metadata] could not parse yt-dlp JSON from download:', err.message);
+    return null;
+  }
 }
 
 export async function getVideoDuration(videoPath) {
@@ -270,61 +307,65 @@ export async function getVideoMetadata(url) {
       ])
     );
     // yt-dlp may emit multiple JSON lines for playlists; take the first
-    const raw = JSON.parse(stdout.trim().split('\n')[0]);
-
-    // Collaborators: IG collab posts expose an array of objects with a username field
-    const rawCollabs = Array.isArray(raw.collaborators) ? raw.collaborators : [];
-    const collaborators = rawCollabs
-      .map((c) => (typeof c === 'string' ? c : c?.username))
-      .filter(Boolean);
-
-    // For FB ads, use the playlist_id (the ad ID) as the canonical identifier
-    const canonicalId = (() => {
-      if (raw.extractor_key === 'FacebookAds') {
-        const adId = raw.playlist_id || raw.id?.replace(/_\d+$/, '');
-        return adId ? `facebook:ad:${adId}` : null;
-      }
-      return raw.id ? `${raw.extractor_key?.toLowerCase() || 'unknown'}:${raw.id}` : null;
-    })();
-
-    return {
-      title: raw.title || raw.fulltitle || '',
-      description: raw.description || '',
-      canonicalId,
-      webpageUrl: raw.webpage_url || url,
-      uploaderUsername: (() => {
-        const uid = raw.uploader_id?.replace(/^@/, '');
-        // Purely numeric = numeric user ID (Instagram stores user IDs here, not handles)
-        if (uid && /^\d+$/.test(uid)) {
-          // Prefer uploader_url which contains the actual profile URL with the real handle
-          // e.g. https://www.instagram.com/chunkyfitcookie/
-          const urlMatch = raw.uploader_url?.match(/instagram\.com\/([^/?#]+)\/?/);
-          if (urlMatch?.[1] && !/^\d+$/.test(urlMatch[1])) return urlMatch[1];
-          // Last resort: raw.uploader — but only if it looks like a handle (no spaces)
-          const fallback = raw.uploader?.replace(/^@/, '');
-          return (fallback && !/^\d+$/.test(fallback) && !/\s/.test(fallback)) ? fallback : null;
-        }
-        return uid || null;
-      })(),
-      uploaderDisplayName: raw.uploader || raw.channel || raw.playlist_uploader || null,
-      thumbnailUrl: raw.thumbnail || null,
-      uploaderUserId: (() => {
-        const uid = raw.uploader_id;
-        return (uid && /^\d+$/.test(uid)) ? uid : null;
-      })(),
-      isCollab: collaborators.length > 0,
-      collaborators,
-      stats: {
-        viewCount: raw.view_count ?? null,
-        likeCount: raw.like_count ?? null,
-        commentCount: raw.comment_count ?? null,
-        shareCount: raw.repost_count ?? raw.share_count ?? null,
-      },
-    };
+    return normalizeMetadata(JSON.parse(stdout.trim().split('\n')[0]), url);
   } catch (err) {
     console.warn('[metadata] yt-dlp dump-json failed:', err.message);
     return null;
   }
+}
+
+/** Map a raw yt-dlp info dict to our normalised metadata object. */
+function normalizeMetadata(raw, url) {
+
+  // Collaborators: IG collab posts expose an array of objects with a username field
+  const rawCollabs = Array.isArray(raw.collaborators) ? raw.collaborators : [];
+  const collaborators = rawCollabs
+    .map((c) => (typeof c === 'string' ? c : c?.username))
+    .filter(Boolean);
+
+  // For FB ads, use the playlist_id (the ad ID) as the canonical identifier
+  const canonicalId = (() => {
+    if (raw.extractor_key === 'FacebookAds') {
+      const adId = raw.playlist_id || raw.id?.replace(/_\d+$/, '');
+      return adId ? `facebook:ad:${adId}` : null;
+    }
+    return raw.id ? `${raw.extractor_key?.toLowerCase() || 'unknown'}:${raw.id}` : null;
+  })();
+
+  return {
+    title: raw.title || raw.fulltitle || '',
+    description: raw.description || '',
+    canonicalId,
+    webpageUrl: raw.webpage_url || url,
+    uploaderUsername: (() => {
+      const uid = raw.uploader_id?.replace(/^@/, '');
+      // Purely numeric = numeric user ID (Instagram stores user IDs here, not handles)
+      if (uid && /^\d+$/.test(uid)) {
+        // Prefer uploader_url which contains the actual profile URL with the real handle
+        // e.g. https://www.instagram.com/chunkyfitcookie/
+        const urlMatch = raw.uploader_url?.match(/instagram\.com\/([^/?#]+)\/?/);
+        if (urlMatch?.[1] && !/^\d+$/.test(urlMatch[1])) return urlMatch[1];
+        // Last resort: raw.uploader — but only if it looks like a handle (no spaces)
+        const fallback = raw.uploader?.replace(/^@/, '');
+        return (fallback && !/^\d+$/.test(fallback) && !/\s/.test(fallback)) ? fallback : null;
+      }
+      return uid || null;
+    })(),
+    uploaderDisplayName: raw.uploader || raw.channel || raw.playlist_uploader || null,
+    thumbnailUrl: raw.thumbnail || null,
+    uploaderUserId: (() => {
+      const uid = raw.uploader_id;
+      return (uid && /^\d+$/.test(uid)) ? uid : null;
+    })(),
+    isCollab: collaborators.length > 0,
+    collaborators,
+    stats: {
+      viewCount: raw.view_count ?? null,
+      likeCount: raw.like_count ?? null,
+      commentCount: raw.comment_count ?? null,
+      shareCount: raw.repost_count ?? raw.share_count ?? null,
+    },
+  };
 }
 
 /**

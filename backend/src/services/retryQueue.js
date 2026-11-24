@@ -1,4 +1,5 @@
 import { listManifests, readManifest, writeManifest } from './storage.js';
+import { isPermanentError } from './errorClass.js';
 // NOTE: downloadAndProcess is imported lazily to avoid a circular-dep issue at
 // module-evaluation time (pipeline → retryQueue → pipeline).
 // By the time scheduleRetry fires, both modules are fully loaded.
@@ -6,27 +7,22 @@ import { listManifests, readManifest, writeManifest } from './storage.js';
 const BASE_DELAY_MS = 5 * 60 * 1000; // 5 minutes
 export const MAX_RETRIES = 8; // ~21 hours total at 2× backoff
 
-// Errors that mean the content is permanently gone — no point retrying.
-const PERMANENT_PATTERNS = [
-  /HTTP Error 404/i,
-  /404[: ].*not found/i,
-  /This post is no longer available/i,
-  /not available in your country/i,
-  /This content isn't available/i,
-  /Video unavailable/i,
-  /This media is not available/i,
-  /account.*private/i,
-  /Private account/i,
-  /content.*removed/i,
-  /post.*deleted/i,
-  /does not exist/i,
-  // Photo posts / carousels — no video to download, retrying won't help
-  /No video formats found/i,
-];
+export { isPermanentError };
 
-export function isPermanentError(errorMessage) {
-  if (!errorMessage) return false;
-  return PERMANENT_PATTERNS.some((p) => p.test(errorMessage));
+// A timer set hours ago must not re-download something that has since
+// succeeded, been retried by hand, or been deleted.
+async function fireIfStillFailed(id, url, retryCount) {
+  let manifest;
+  try {
+    manifest = await readManifest(id);
+  } catch {
+    return;
+  }
+  if (manifest.status !== 'error') return;
+  // Lazy import avoids circular-dep at eval time.
+  const { downloadAndProcess } = await import('./pipeline.js');
+  // Goes through the paced queue like everything else.
+  downloadAndProcess(id, url, retryCount);
 }
 
 function delayMs(retryCount) {
@@ -58,18 +54,21 @@ export async function scheduleRetry(id, url, retryCount) {
   pending.add(id);
   console.log(`[retry] ${id}: attempt ${retryCount + 1}/${MAX_RETRIES} scheduled in ${mins} min`);
 
-  setTimeout(async () => {
+  const t = setTimeout(() => {
     pending.delete(id);
-    console.log(`[retry] ${id}: starting attempt ${retryCount + 1}`);
-    // Lazy import avoids circular-dep at eval time.
-    const { downloadAndProcess } = await import('./pipeline.js');
-    await downloadAndProcess(id, url, retryCount + 1);
+    fireIfStillFailed(id, url, retryCount + 1);
   }, delay);
+  t.unref?.();
 }
 
 /**
- * Called at server startup — reschedules any manifests that previously failed
- * with a retryable error.
+ * Called at server startup — picks up manifests that previously failed with a
+ * retryable error.
+ *
+ * Retries whose time has already passed are NOT fired on a timer: they go
+ * straight into the paced download queue (oldest due first), which runs them one
+ * at a time per platform with a gap between each. However many failures have
+ * piled up, a restart can never turn into a burst.
  */
 export async function initRetryQueue() {
   let manifests;
@@ -79,41 +78,37 @@ export async function initRetryQueue() {
     return;
   }
 
-  let count = 0;
-  for (const m of manifests) {
-    if (m.status !== 'error') continue;
-    if (isPermanentError(m.error)) continue;
+  const { downloadAndProcess } = await import('./pipeline.js');
+  const now = Date.now();
+  const due = [];
+  let later = 0;
 
+  for (const m of manifests) {
+    if (m.status !== 'error' || !m.url) continue;
+    if (isPermanentError(m.error)) continue;
     const retryCount = m.retryCount ?? 0;
     if (retryCount >= MAX_RETRIES) continue;
+    if (pending.has(m.id)) continue;
 
-    // If nextRetryAt is still in the future, honour it; otherwise run soon.
-    let delay = delayMs(retryCount);
-    if (m.nextRetryAt) {
-      const remaining = new Date(m.nextRetryAt).getTime() - Date.now();
-      delay = remaining > 0 ? remaining : 5_000;
+    const dueAt = m.nextRetryAt ? new Date(m.nextRetryAt).getTime() : now + delayMs(retryCount);
+    if (dueAt <= now) {
+      due.push({ m, retryCount, dueAt });
+      continue;
     }
 
-    // scheduleRetry re-persists nextRetryAt; override the delay manually.
-    if (pending.has(m.id)) continue;
     pending.add(m.id);
-
-    const retryCount_ = retryCount; // capture for closure
-    const id = m.id;
-    const url = m.url;
-    console.log(`[retry] ${id}: resuming after restart (attempt ${retryCount_ + 1}/${MAX_RETRIES}) in ${Math.round(delay / 60000)} min`);
-
-    setTimeout(async () => {
-      pending.delete(id);
-      console.log(`[retry] ${id}: starting attempt ${retryCount_ + 1}`);
-      const { downloadAndProcess } = await import('./pipeline.js');
-      await downloadAndProcess(id, url, retryCount_ + 1);
-    }, delay);
-
-    count++;
+    later++;
+    const t = setTimeout(() => {
+      pending.delete(m.id);
+      fireIfStillFailed(m.id, m.url, retryCount + 1);
+    }, dueAt - now);
+    t.unref?.();
   }
 
-  if (count > 0) {
-    console.log(`[retry] ${count} failed video(s) queued for retry`);
+  due.sort((a, b) => a.dueAt - b.dueAt);
+  for (const { m, retryCount } of due) downloadAndProcess(m.id, m.url, retryCount + 1);
+
+  if (due.length || later) {
+    console.log(`[retry] ${due.length} failed video(s) queued (paced), ${later} waiting on their backoff timer`);
   }
 }

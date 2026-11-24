@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { getCookies, setCookies, deleteCookies, listCookiePlatforms } from '../services/db.js';
 import { getCookieStatus, clearCookieStatus } from '../services/downloader.js';
+import { getStatus as getGuardStatus, pause as pausePlatform, resume as resumePlatform } from '../services/platformGuard.js';
 
 const router = Router();
 
@@ -87,6 +88,24 @@ router.delete('/cookies/:platform/:role?', (req, res) => {
   const { platform, role = 'main' } = req.params;
   deleteCookies(platform, role);
   res.json({ ok: true });
+});
+
+// GET /api/settings/platforms — per-platform queue + pause state
+router.get('/platforms', (req, res) => {
+  res.json(getGuardStatus());
+});
+
+// POST /api/settings/platforms/:platform/pause — stop all requests to a platform ({ hours }, default 24)
+router.post('/platforms/:platform/pause', (req, res) => {
+  const hours = Math.min(Math.max(Number(req.body?.hours) || 24, 1), 24 * 14);
+  pausePlatform(req.params.platform, hours);
+  res.json(getGuardStatus());
+});
+
+// POST /api/settings/platforms/:platform/resume — lift a pause early
+router.post('/platforms/:platform/resume', (req, res) => {
+  resumePlatform(req.params.platform);
+  res.json(getGuardStatus());
 });
 
 export default router;
