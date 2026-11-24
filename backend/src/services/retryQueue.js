@@ -1,5 +1,6 @@
 import { listManifests, readManifest, writeManifest } from './storage.js';
 import { isPermanentError } from './errorClass.js';
+import { checkVideoUrl } from './urlCheck.js';
 // NOTE: downloadAndProcess is imported lazily to avoid a circular-dep issue at
 // module-evaluation time (pipeline → retryQueue → pipeline).
 // By the time scheduleRetry fires, both modules are fully loaded.
@@ -85,7 +86,7 @@ export async function initRetryQueue() {
 
   for (const m of manifests) {
     if (m.status !== 'error' || !m.url) continue;
-    if (isPermanentError(m.error)) continue;
+    if (isPermanentError(m.error) || checkVideoUrl(m.url)) continue;
     const retryCount = m.retryCount ?? 0;
     if (retryCount >= MAX_RETRIES) continue;
     if (pending.has(m.id)) continue;

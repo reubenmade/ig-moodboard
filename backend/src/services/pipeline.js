@@ -7,6 +7,7 @@ import { scheduleRetry } from './retryQueue.js';
 import { isPermanentError } from './errorClass.js';
 import { enqueue, pausedUntil } from './platformGuard.js';
 import { transcribeVideo } from './transcriber.js';
+import { checkVideoUrl, badLinkError } from './urlCheck.js';
 
 /**
  * Queue a video for download + processing. Returns immediately-ish: the job
@@ -27,6 +28,23 @@ export function downloadAndProcess(id, url, retryCount = 0, options = {}) {
 
 async function processVideo(id, url, retryCount, options) {
   const { autoTranscribe = false } = options;
+
+  // A link that could never be a video fails here, permanently, without a
+  // single request to the platform.
+  const bad = checkVideoUrl(url);
+  if (bad) {
+    console.log(`[pipeline] ${id}: ${badLinkError(bad)} — not attempting`);
+    try {
+      const manifest = await readManifest(id);
+      manifest.status = 'error';
+      manifest.error = badLinkError(bad);
+      delete manifest.retryCount;
+      delete manifest.nextRetryAt;
+      await writeManifest(id, manifest);
+    } catch { /* ignore */ }
+    return;
+  }
+
   try {
     const vFile = videoFile(id);
     const fDir = framesDir(id);

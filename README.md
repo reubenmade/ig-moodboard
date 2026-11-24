@@ -32,6 +32,10 @@ Everything that talks to a platform goes through `backend/src/services/platformG
   and is stored in `data/platform-guard.json` so restarts don't reset it. After the cooldown one
   request goes out as a probe; if it works, normal service resumes.
 - Settings → Downloads shows each platform's state, with manual Pause / Resume.
+- **Bad links cost nothing.** Pasted text, profile pages, several links run together and unsupported
+  sites are rejected when added, fail permanently if already saved, and never reach the platform, so
+  they can't count towards a pause. Only failures within the last 30 minutes count towards the
+  5-in-a-row rule. Settings → Junk entries lists saved bad links for review and deletion.
 
 Tune with `DOWNLOAD_GAP_SECONDS` / `DOWNLOAD_USER_GAP_SECONDS` (see `.env.example`).
 

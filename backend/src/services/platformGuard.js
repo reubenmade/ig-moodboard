@@ -37,6 +37,12 @@ export const config = {
   // Consecutive non-permanent failures on one platform before we assume
   // something is wrong and pause, even if the error text isn't recognised.
   failureThreshold: 5,
+  // ...and they must be recent. A failure only extends the run if the previous
+  // one was within this window; otherwise the count starts again from 1.
+  failureWindowMs: 30 * MIN,
+  // A block from long ago shouldn't make today's cooldown longer: strikes are
+  // forgotten once this much time has passed since the last pause ended.
+  strikeMemoryMs: 24 * HOUR,
   stateFile: process.env.PLATFORM_GUARD_STATE_FILE || join(VIDEOS_DIR, '..', 'platform-guard.json'),
 };
 
@@ -93,8 +99,11 @@ export function assertNotPaused(platform) {
 
 function trip(platform, reason, detail) {
   const e = entry(platform);
+  const lastPauseEnd = e.pausedUntil ? new Date(e.pausedUntil).getTime() : 0;
+  if (lastPauseEnd && Date.now() - lastPauseEnd > config.strikeMemoryMs) e.strikes = 0;
   e.strikes += 1;
   e.failures = 0;
+  e.lastFailureAt = null;
   const cooldown = Math.min(config.cooldownMs[reason] * 2 ** (e.strikes - 1), config.maxCooldownMs);
   e.pausedUntil = new Date(Date.now() + cooldown).toISOString();
   e.reason = reason;
@@ -117,7 +126,11 @@ export function reportError(platform, message) {
   if (kind) return trip(platform, kind, message);
   if (isPermanentError(message)) return; // a clean "gone" answer says nothing about our standing
   const e = entry(platform);
+  const now = Date.now();
+  const last = e.lastFailureAt ? new Date(e.lastFailureAt).getTime() : 0;
+  if (!last || now - last > config.failureWindowMs) e.failures = 0; // old failures don't count
   e.failures += 1;
+  e.lastFailureAt = new Date(now).toISOString();
   if (e.failures >= config.failureThreshold) return trip(platform, 'repeated-failures', message);
   save();
 }

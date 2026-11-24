@@ -353,6 +353,89 @@ function RetryFailedSection() {
   );
 }
 
+function JunkSection() {
+  const [junk, setJunk] = useState(null); // null = not loaded yet
+  const [selected, setSelected] = useState(new Set());
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState('');
+
+  async function load() {
+    setBusy(true);
+    setResult('');
+    try {
+      const rows = await fetch('/api/videos/junk').then((r) => r.json());
+      setJunk(rows);
+      setSelected(new Set(rows.filter((j) => !j.inNote).map((j) => j.id)));
+    } catch {
+      setResult('Could not load');
+    }
+    setBusy(false);
+  }
+
+  function toggle(id) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+
+  async function handleDelete() {
+    if (selected.size === 0) return;
+    if (!confirm(`Permanently delete ${selected.size} entr${selected.size === 1 ? 'y' : 'ies'}? This can't be undone.`)) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/videos/junk/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [...selected] }),
+      }).then((r) => r.json());
+      await load();
+      setResult(`Deleted ${res.deleted.length}${res.refused.length ? `, left ${res.refused.length}` : ''}`);
+    } catch {
+      setResult('Delete failed');
+    }
+    setBusy(false);
+  }
+
+  const mono = { fontFamily: 'var(--font-mono)', fontSize: '10px' };
+  const btn = { ...mono, letterSpacing: '0.08em', textTransform: 'uppercase', background: 'var(--color-black)', color: 'var(--color-white)', border: 'none', padding: '8px 20px', cursor: busy ? 'default' : 'pointer' };
+
+  return (
+    <div style={{ border: 'var(--border)', marginBottom: '24px' }}>
+      <div style={{ padding: '12px 16px', borderBottom: 'var(--border)', fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
+        Junk entries
+      </div>
+      <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        <div style={{ ...mono, color: '#666' }}>
+          Failed entries that could never be a video: pasted text, profile pages, several links run together, unsupported sites.
+          Nothing is deleted until you tick it and confirm.
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+          <button onClick={load} disabled={busy} style={btn}>{junk === null ? 'Find junk entries' : 'Refresh'}</button>
+          {junk !== null && junk.length > 0 && (
+            <button onClick={handleDelete} disabled={busy || selected.size === 0} style={{ ...btn, background: selected.size ? '#b00020' : '#ccc' }}>
+              Delete selected ({selected.size})
+            </button>
+          )}
+          <span style={{ ...mono, color: '#666' }}>{result || (junk !== null && junk.length === 0 ? 'None found' : '')}</span>
+        </div>
+        {junk !== null && junk.map((j) => (
+          <label key={j.id} style={{ ...mono, display: 'flex', gap: '10px', alignItems: 'flex-start', cursor: j.inNote ? 'default' : 'pointer' }}>
+            <input type="checkbox" checked={selected.has(j.id)} disabled={j.inNote} onChange={() => toggle(j.id)} />
+            <span style={{ flex: 1, minWidth: 0 }}>
+              <span style={{ display: 'block', wordBreak: 'break-all' }}>{j.url.length > 200 ? `${j.url.slice(0, 200)}…` : j.url || '(empty)'}</span>
+              <span style={{ color: '#666' }}>
+                {j.message}{j.inNote ? ' · used in a note, so it stays' : ''}
+              </span>
+            </span>
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export default function Settings() {
   const [saved, setSaved] = useState({}); // { 'tiktok:main': '2024-...', 'instagram:main': '...', 'instagram:scraper': '...' }
 
@@ -381,6 +464,7 @@ export default function Settings() {
       </h1>
 
       <RetryFailedSection />
+      <JunkSection />
 
       <p style={{
         fontFamily: 'var(--font-mono)',

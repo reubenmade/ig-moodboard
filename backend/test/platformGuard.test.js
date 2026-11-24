@@ -124,3 +124,31 @@ test('queued jobs do not run while paused; a requeued job runs again after resum
   assert.equal(attempts, 2);
   assert.equal(others, 3);
 });
+
+test('bad-link errors never count towards a pause', () => {
+  for (let i = 0; i < 20; i++) {
+    guard.reportError('tiktok', 'ERROR: Unsupported URL: https://www.tiktok.com/@someone');
+    guard.reportError('tiktok', "ERROR: 'hello there' is not a valid URL");
+    guard.reportError('tiktok', 'Bad link: This is a profile page, not a video');
+  }
+  assert.equal(guard.pausedUntil('tiktok'), 0);
+});
+
+test('old failures do not count: only a recent run of failures pauses', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (let i = 0; i < 4; i++) guard.reportError('tiktok', 'Unable to extract webpage video data');
+  t.mock.timers.tick(31 * 60_000); // the run goes stale
+  for (let i = 0; i < 4; i++) guard.reportError('tiktok', 'Unable to extract webpage video data');
+  assert.equal(guard.pausedUntil('tiktok'), 0, '4 old + 4 new is not 5 in a row');
+  guard.reportError('tiktok', 'Unable to extract webpage video data');
+  assert.ok(guard.pausedUntil('tiktok') > Date.now());
+});
+
+test('strikes from a block long ago do not lengthen a new cooldown', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  guard.reportError('instagram', 'HTTP Error 429: Too Many Requests');
+  const first = guard.pausedUntil('instagram') - Date.now();
+  t.mock.timers.tick(first + 25 * 3600_000);
+  guard.reportError('instagram', 'HTTP Error 429: Too Many Requests');
+  assert.ok(guard.pausedUntil('instagram') - Date.now() <= first);
+});

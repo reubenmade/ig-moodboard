@@ -17,6 +17,10 @@ const PERMANENT_PATTERNS = [
   /does not exist/i,
   // Photo posts / carousels — no video to download, retrying won't help
   /No video formats found/i,
+  // The link itself is the problem — nothing the platform does will change that
+  /Unsupported URL/i,
+  /is not a valid URL/i,
+  /^Bad link:/i,
 ];
 
 // The platform is refusing this server's IP outright.

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { randomUUID } from 'crypto';
-import { access, unlink, rename } from 'fs/promises';
+import { access, unlink, rename, rm } from 'fs/promises';
 import { constants } from 'fs';
 import multer from 'multer';
 import { join } from 'path';
@@ -21,6 +21,8 @@ import { extractFrameAtTime, detectShots } from '../services/shotDetector.js';
 import { getVideoDuration, getVideoMetadata, platformForUrl } from '../services/downloader.js';
 import { enqueue } from '../services/platformGuard.js';
 import { isPermanentError } from '../services/errorClass.js';
+import { checkVideoUrl, badLinkError } from '../services/urlCheck.js';
+import { videoDir } from '../services/storage.js';
 import { canonicalizeUrl, extractAccountFromUrl } from '../services/canonicalize.js';
 import { getNotesForVideo, getVideoIdsInNotes, upsertAccount, getIgMediaByManifestId, getMediaInsightHistory } from '../services/db.js';
 import { downloadAndProcess } from '../services/pipeline.js';
@@ -147,6 +149,9 @@ router.post('/', async (req, res) => {
   const { url, noteId } = req.body;
   if (!url) return res.status(400).json({ error: 'url is required' });
 
+  const bad = checkVideoUrl(url);
+  if (bad) return res.status(400).json({ error: bad.message, reason: bad.reason });
+
   const platform = detectPlatform(url);
   if (!platform) {
     return res.status(400).json({ error: 'Unsupported URL — must be an Instagram, TikTok, or Facebook Ad Library link (TikTok photo posts are not supported)' });
@@ -197,7 +202,19 @@ router.post('/retry-failed', async (req, res) => {
   let queued = 0;
   let skippedPermanent = 0;
   for (const m of failed) {
-    if (isPermanentError(m.error)) { skippedPermanent++; continue; }
+    const bad = checkVideoUrl(m.url);
+    if (bad || isPermanentError(m.error)) {
+      // Relabel junk so the library shows why it will never download
+      if (bad && m.error !== badLinkError(bad)) {
+        const manifest = await readManifest(m.id);
+        manifest.error = badLinkError(bad);
+        delete manifest.retryCount;
+        delete manifest.nextRetryAt;
+        await writeManifest(m.id, manifest);
+      }
+      skippedPermanent++;
+      continue;
+    }
     const manifest = await readManifest(m.id);
     manifest.status = 'pending';
     manifest.error = null;
@@ -208,6 +225,48 @@ router.post('/retry-failed', async (req, res) => {
     queued++;
   }
   res.json({ queued, skippedPermanent });
+});
+
+// Failed entries whose saved "URL" could never be a video: pasted notes,
+// profile pages, several links run together, unsupported sites.
+async function findJunk() {
+  const manifests = await listManifests();
+  const inNotes = new Set(getVideoIdsInNotes());
+  return manifests
+    .filter((m) => m.status === 'error' || m.status === 'pending')
+    .map((m) => ({ m, bad: checkVideoUrl(m.url) }))
+    .filter(({ m, bad }) => bad || /Unsupported URL|is not a valid URL/i.test(m.error || ''))
+    .map(({ m, bad }) => ({
+      id: m.id,
+      url: m.url ?? '',
+      reason: bad?.reason || 'unsupported',
+      message: bad?.message || 'yt-dlp does not support this link',
+      addedAt: m.downloadedAt || null,
+      inNote: inNotes.has(m.id),
+    }));
+}
+
+// GET /api/videos/junk — list junk entries for review. Deletes nothing.
+router.get('/junk', async (req, res) => {
+  res.json(await findJunk());
+});
+
+// POST /api/videos/junk/delete { ids: [...] } — permanently delete the listed
+// entries. Only ids that are currently on the junk list are accepted, so this
+// can never remove a real video; entries used in a note are left alone.
+router.post('/junk/delete', async (req, res) => {
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const junk = new Map((await findJunk()).map((j) => [j.id, j]));
+  const deleted = [];
+  const refused = [];
+  for (const id of ids) {
+    const entry = junk.get(id);
+    if (!entry) { refused.push({ id, why: 'not a junk entry' }); continue; }
+    if (entry.inNote) { refused.push({ id, why: 'used in a note' }); continue; }
+    await rm(videoDir(id), { recursive: true, force: true });
+    deleted.push(id);
+  }
+  res.json({ deleted, refused });
 });
 
 // POST /api/videos/refresh-all-stats — bulk re-fetch metadata for all ready videos.
