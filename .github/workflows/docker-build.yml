@@ -3,7 +3,7 @@ name: Build and Push Docker Images
 # Pushing :latest IS deploying: the homeserver's deploy-agent pulls it within a
 # minute. So nothing is pushed until the tests pass AND every image has been
 # built, started and reported healthy right here.
-# Nothing in this workflow may run on a self-hosted runner.
+# Everything here runs on GitHub-hosted runners; nothing touches the server.
 
 on:
   push:
