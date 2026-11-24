@@ -2,7 +2,17 @@ import Database from 'better-sqlite3';
 import { join } from 'path';
 
 const DB_PATH = process.env.DB_PATH || join(process.cwd(), 'data', 'db.sqlite');
-const db = new Database(DB_PATH, { readonly: true });
+
+// Opened on first use and retried on every call until it works: the database is
+// created by the backend, so on a fresh volume (or if this container wins the
+// start race) it may not exist yet. Failing a single request beats crash-looping.
+let handle = null;
+const db = {
+  prepare(sql) {
+    handle ??= new Database(DB_PATH, { readonly: true });
+    return handle.prepare(sql);
+  },
+};
 
 const MEDIA_SORT_METRICS = new Set([
   'reach', 'views', 'likes', 'comments', 'shares', 'saved', 'total_interactions',

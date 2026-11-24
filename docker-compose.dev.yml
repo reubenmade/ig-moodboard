@@ -1,4 +1,6 @@
-# Local development — builds images from source
+# Local dev only. Production compose: reubenmade/homeserver /opt/stacks/vinspo/
+#
+# Builds images from source.
 # Usage: docker compose -f docker-compose.dev.yml up --build
 
 services:
@@ -12,6 +14,8 @@ services:
       META_APP_SECRET: ${META_APP_SECRET:-}
       META_REDIRECT_URI: ${META_REDIRECT_URI:-}
       ANALYTICS_MIN_DATE: ${ANALYTICS_MIN_DATE:-}
+      DOWNLOAD_GAP_SECONDS: ${DOWNLOAD_GAP_SECONDS:-}
+      DOWNLOAD_USER_GAP_SECONDS: ${DOWNLOAD_USER_GAP_SECONDS:-}
     volumes:
       - app_data:/app/data
     restart: unless-stopped
