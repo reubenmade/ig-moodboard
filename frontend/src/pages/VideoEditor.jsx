@@ -24,6 +24,7 @@ export default function VideoEditor() {
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleValue, setTitleValue] = useState('');
   const [transcript, setTranscript] = useState(null);
+  const [transcriptCopied, setTranscriptCopied] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
   const [transcriptError, setTranscriptError] = useState(null);
@@ -158,6 +159,29 @@ export default function VideoEditor() {
   if (loading) return (
     <div style={{ padding: '40px', fontFamily: 'var(--font-mono)', fontSize: '10px' }}>Loading...</div>
   );
+
+  async function handleCopyTranscript() {
+    // Plain text only — no timestamps — as one paragraph.
+    const text = transcript?.text?.trim()
+      || (transcript?.segments || []).map((s) => s.text.trim()).filter(Boolean).join(' ');
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Fallback for browsers that block the async clipboard API
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    setTranscriptCopied(true);
+    setTimeout(() => setTranscriptCopied(false), 1500);
+  }
 
   if (!video) return (
     <div style={{ padding: '40px' }}><p>Video not found. <Link to="/">← Back</Link></p></div>
@@ -457,6 +481,11 @@ export default function VideoEditor() {
                 }}>
                   [{transcript.language}]
                 </span>
+              )}
+              {transcript.segments?.length > 0 && (
+                <button onClick={handleCopyTranscript} title="Copy the transcript as plain text, without timestamps">
+                  {transcriptCopied ? 'Copied ✓' : 'Copy text'}
+                </button>
               )}
               {transcript.segments?.length > 0 ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' }}>
