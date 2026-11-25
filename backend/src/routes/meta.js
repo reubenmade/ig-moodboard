@@ -7,7 +7,7 @@ import {
   listPages,
   getIgAccountForPage,
 } from '../services/metaGraph.js';
-import { getMetaConnection, upsertMetaConnection, deleteMetaConnection, upsertAccount } from '../services/db.js';
+import { getMetaConnection, upsertMetaConnection, deleteMetaConnection, upsertAccount, setMetaTokenError } from '../services/db.js';
 
 const router = Router();
 
@@ -70,9 +70,12 @@ router.get('/oauth/callback', async (req, res) => {
       page_name: page.name,
       ig_user_id: igAccount.id,
       ig_username: igAccount.username,
-      access_token: accessToken,
-      token_expires_at: expiresAt,
+      // Prefer the Page token: it doesn't expire. Fall back to the 60-day User token
+      // only if Meta didn't return one (shouldn't happen with pages_show_list).
+      access_token: page.access_token || accessToken,
+      token_expires_at: page.access_token ? null : expiresAt,
     });
+    setMetaTokenError(null);
 
     // In production, frontend + backend are same-origin (nginx proxies /api internally), so
     // CORS_ORIGIN is intentionally unset there — derive the origin from META_REDIRECT_URI
@@ -96,6 +99,9 @@ router.get('/status', (req, res) => {
     igUsername: conn.ig_username,
     pageName: conn.page_name,
     tokenExpiresAt: conn.token_expires_at,
+    tokenError: conn.token_error || null,
+    needsReconnect: !!conn.token_error
+      || (conn.token_expires_at ? new Date(conn.token_expires_at).getTime() < Date.now() : false),
   });
 });
 

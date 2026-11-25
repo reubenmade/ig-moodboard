@@ -143,13 +143,17 @@ router.post('/upload', upload.single('video'), async (req, res) => {
 });
 
 // POST /api/videos — submit URL (with dedup)
-router.post('/', async (req, res) => {
-  const { url, noteId } = req.body;
-  if (!url) return res.status(400).json({ error: 'url is required' });
+/**
+ * Create a video from a link and queue its download. Shared by POST /api/videos
+ * and the share-sheet endpoint (POST /api/quick-add).
+ * Returns { status, body } — the HTTP status and JSON body to send.
+ */
+export async function addVideoFromUrl(url) {
+  if (!url) return { status: 400, body: { error: 'url is required' } };
 
   const platform = detectPlatform(url);
   if (!platform) {
-    return res.status(400).json({ error: 'Unsupported URL — must be an Instagram, TikTok, or Facebook Ad Library link (TikTok photo posts are not supported)' });
+    return { status: 400, body: { error: 'Unsupported URL — must be an Instagram, TikTok, or Facebook Ad Library link (TikTok photo posts are not supported)' } };
   }
 
   // Dedup check
@@ -157,7 +161,7 @@ router.post('/', async (req, res) => {
   if (canonical) {
     const existing = await findExistingVideo(canonical);
     if (existing) {
-      return res.status(200).json({ id: existing.id, status: existing.status, existing: true });
+      return { status: 200, body: { id: existing.id, status: existing.status, existing: true } };
     }
   }
 
@@ -186,11 +190,14 @@ router.post('/', async (req, res) => {
   // Fire-and-forget — the user just asked for this one, so it jumps the queue
   downloadAndProcess(id, url, 0, { priority: 'user' });
 
-  res.status(201).json({ id, status: 'pending', existing: false });
+  return { status: 201, body: { id, status: 'pending', existing: false } };
+}
+
+router.post('/', async (req, res) => {
+  const { status, body } = await addVideoFromUrl(req.body?.url);
+  res.status(status).json(body);
 });
 
-// POST /api/videos/retry-failed — re-queue every failed download that could still succeed.
-// Goes into the paced background queue; permanently-gone videos are skipped.
 router.post('/retry-failed', async (req, res) => {
   const manifests = await listManifests();
   const failed = manifests.filter((m) => m.status === 'error' && m.url);

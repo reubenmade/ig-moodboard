@@ -95,6 +95,7 @@ function EmbedLightbox({ video, platform, onClose, onSave, saving }) {
         background: 'var(--color-white)',
         border: 'var(--border)',
         width: '380px',
+        maxWidth: 'calc(100vw - 32px)',
         display: 'flex',
         flexDirection: 'column',
         maxHeight: '92vh',
@@ -372,7 +373,7 @@ export default function AccountDetail() {
       <div style={{
         background: 'var(--color-white)', borderBottom: 'var(--border)',
         padding: '16px 24px',
-        display: 'flex', alignItems: 'center', gap: '12px',
+        display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap',
       }}>
         <Link to="/accounts" style={{
           fontFamily: 'var(--font-mono)', fontSize: '9px', letterSpacing: '0.06em',
@@ -381,7 +382,7 @@ export default function AccountDetail() {
         }}>
           ← Accounts
         </Link>
-        <div style={{ flex: 1 }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <span style={{
               fontFamily: 'var(--font-mono)', fontSize: '14px', fontWeight: 700,

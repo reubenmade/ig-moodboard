@@ -14,7 +14,9 @@ import authRouter from './routes/auth.js';
 import shareRouter from './routes/share.js';
 import metaRouter from './routes/meta.js';
 import analyticsRouter from './routes/analytics.js';
-import { requireAuth } from './middleware/auth.js';
+import apiKeysRouter from './routes/apiKeys.js';
+import quickAddRouter from './routes/quickAdd.js';
+import { requireAuth, requireSessionOrApiKey } from './middleware/auth.js';
 import { scheduleMetaRefresh } from './services/metaSync.js';
 
 // Initialise DB (side-effect import creates tables)
@@ -52,6 +54,9 @@ app.use('/api/auth', authRouter);
 // Share routes are public (no auth required)
 app.use('/api/share', shareRouter);
 
+// Share-sheet endpoint: accepts an API key as well as a session
+app.use('/api/quick-add', requireSessionOrApiKey, quickAddRouter);
+
 // Everything else requires authentication
 app.use('/api', requireAuth);
 app.use('/media', requireAuth);
@@ -63,6 +68,7 @@ app.use('/api/videos', videosRouter);
 app.use('/api/notes', notesRouter);
 app.use('/api/accounts', accountsRouter);
 app.use('/api/settings', settingsRouter);
+app.use('/api/api-keys', apiKeysRouter);
 app.use('/api/meta', metaRouter);
 app.use('/api/analytics', analyticsRouter);
 

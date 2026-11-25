@@ -14,7 +14,10 @@ async function graphRequest(path, params = {}) {
   const res = await fetch(url);
   const data = await res.json();
   if (data.error) {
-    throw new Error(`Graph API error (${path}): ${data.error.message} [${data.error.type}/${data.error.code}]`);
+    const err = new Error(`Graph API error (${path}): ${data.error.message} [${data.error.type}/${data.error.code}]`);
+    err.graphCode = data.error.code;
+    err.graphSubcode = data.error.error_subcode;
+    throw err;
   }
   return data;
 }
@@ -54,9 +57,20 @@ export async function getLongLivedToken(shortLivedToken) {
 // Refreshing a long-lived token resets its 60-day clock — same call as the initial exchange.
 export const refreshLongLivedToken = getLongLivedToken;
 
+// Each page comes back with its own Page access token. When the request is made
+// with a long-lived User token, the Page tokens have no expiry date, so storing
+// the Page token (not the 60-day User token) means the connection doesn't lapse
+// every two months. It still dies if the user changes their Facebook password,
+// removes the app, or Meta's 90-day data-access window passes without a login.
 export async function listPages(userToken) {
-  const data = await graphRequest('/me/accounts', { access_token: userToken, fields: 'id,name' });
+  const data = await graphRequest('/me/accounts', { access_token: userToken, fields: 'id,name,access_token' });
   return data.data || [];
+}
+
+// Error 190 = OAuthException: the token expired, was revoked, or the session was
+// invalidated (password change, logout from all devices). Only a new login fixes it.
+export function isAuthError(err) {
+  return err?.graphCode === 190 || /OAuthException\/190\]/.test(err?.message || '');
 }
 
 export async function getIgAccountForPage(pageId, token) {

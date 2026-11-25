@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import {
   getMetaConnection,
   upsertMetaConnection,
+  setMetaTokenError,
   upsertIgMedia,
   setIgMediaManifestId,
   insertMediaInsightSnapshot,
@@ -17,7 +18,17 @@ import {
   getAccountInsights,
   getAccountProfile,
   refreshLongLivedToken,
+  isAuthError,
 } from './metaGraph.js';
+
+const RECONNECT_MESSAGE = 'Instagram connection expired — click Reconnect to log in to Facebook again.';
+
+function handleAuthFailure(err) {
+  if (!isAuthError(err)) return false;
+  setMetaTokenError(err.message);
+  console.error('[metaSync] Meta rejected the stored token:', err.message);
+  return true;
+}
 
 // In-memory job store, mirrors the pattern in routes/accounts.js
 const syncJobs = new Map();
@@ -44,7 +55,7 @@ export function startMetaSync({ full = false, maxAgeDays = null } = {}) {
   syncJobs.set(jobId, job);
   runMetaSync(job, { full, maxAgeDays }).catch((err) => {
     job.status = 'error';
-    job.error = err.message;
+    job.error = handleAuthFailure(err) ? RECONNECT_MESSAGE : err.message;
     console.error('[metaSync] job failed:', err.message);
   });
   return jobId;
@@ -173,6 +184,9 @@ export async function runMetaSync(job, { full = false, maxAgeDays = null } = {})
     console.warn('[metaSync] account insights snapshot failed:', err.message);
   }
 
+  // A sync that got this far had a working token.
+  if (conn.token_error) setMetaTokenError(null);
+
   job.phase = 'done';
   job.status = job.cancelled ? 'cancelled' : 'done';
 }
@@ -194,7 +208,7 @@ async function maybeRefreshToken() {
       upsertMetaConnection({ ...conn, access_token: accessToken, token_expires_at: expiresAt });
       console.log('[metaSync] refreshed long-lived access token');
     } catch (err) {
-      console.error('[metaSync] token refresh failed:', err.message);
+      if (!handleAuthFailure(err)) console.error('[metaSync] token refresh failed:', err.message);
     }
   }
 }
@@ -211,7 +225,7 @@ export function scheduleMetaRefresh() {
       await runMetaSync(job, { full: false });
       console.log(`[metaSync] daily refresh done — ${job.queued} new, ${job.skipped} refreshed`);
     } catch (err) {
-      console.error('[metaSync] daily refresh failed:', err.message);
+      if (!handleAuthFailure(err)) console.error('[metaSync] daily refresh failed:', err.message);
     }
   };
 

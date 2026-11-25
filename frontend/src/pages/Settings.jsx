@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import ShareSheetSection from '../components/ShareSheetSection.jsx';
 
 const IG_STEPS = [
   'Open www.instagram.com in your browser and make sure you are logged in.',
@@ -381,6 +382,8 @@ export default function Settings() {
       </h1>
 
       <RetryFailedSection />
+
+      <ShareSheetSection />
 
       <p style={{
         fontFamily: 'var(--font-mono)',

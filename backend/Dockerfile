@@ -19,6 +19,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+# Bake the Whisper model into the image so transcription never downloads it at
+# runtime. It lives outside /app/data (a volume) so the image's copy is what's used.
+ENV WHISPER_MODELS_DIR=/app/models
+RUN python3 -c "from faster_whisper.utils import download_model; print(download_model('tiny', cache_dir='/app/models'))"
+
 COPY package.json ./
 RUN npm install --omit=dev
 

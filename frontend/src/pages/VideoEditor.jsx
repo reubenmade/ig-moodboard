@@ -170,6 +170,7 @@ export default function VideoEditor() {
     <div style={{ minHeight: '100vh', background: 'var(--color-bg)' }}>
       {/* Header */}
       <header
+        className="editor-header"
         style={{
           borderBottom: 'var(--border)',
           background: 'var(--color-white)',
@@ -268,6 +269,7 @@ export default function VideoEditor() {
             href={video.url}
             target="_blank"
             rel="noreferrer"
+            className="editor-url"
             onClick={(e) => e.stopPropagation()}
             style={{
               fontFamily: 'var(--font-mono)',
@@ -287,7 +289,7 @@ export default function VideoEditor() {
 
         {/* Video-level tags */}
         {video.status === 'ready' && (
-          <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="editor-tags" style={{ flex: 1, minWidth: 0 }}>
             <TagInput
               tags={video.tags || []}
               onChange={handleVideoTagChange}
@@ -430,7 +432,7 @@ export default function VideoEditor() {
               color: 'var(--color-muted)',
               textTransform: 'uppercase',
             }}>
-              Transcribing… (downloading model on first run)
+              Transcribing…
             </span>
           )}
           {transcriptError && (

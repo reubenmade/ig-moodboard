@@ -4,7 +4,9 @@ import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(__dirname, '../transcribe.py');
-const MODELS_DIR = join(__dirname, '../../data/models');
+// The Docker image ships the model in /app/models (WHISPER_MODELS_DIR). Local dev
+// falls back to data/models, where it is downloaded once on first use.
+const MODELS_DIR = process.env.WHISPER_MODELS_DIR || join(__dirname, '../../data/models');
 
 /**
  * Transcribe a video file using faster-whisper (on-device).
@@ -30,7 +32,9 @@ export function transcribeVideo(videoPath, model = 'tiny') {
         if (result.error) {
           reject(new Error(result.error));
         } else {
-          resolve(result);
+          const { modelDownloaded, ...transcript } = result;
+          if (modelDownloaded) console.log(`[transcribe] downloaded Whisper model '${model}' into ${MODELS_DIR}`);
+          resolve(transcript);
         }
       } catch {
         reject(new Error(`Failed to parse transcription output: ${raw.slice(0, 200)}`));

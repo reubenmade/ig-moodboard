@@ -42,6 +42,7 @@ const VideoFinderPanel = forwardRef(function VideoFinderPanel(
     border: '1px solid #ddd',
     boxShadow: '0 4px 16px rgba(0,0,0,0.12)',
     width: '320px',
+    maxWidth: 'calc(100vw - 32px)',
     maxHeight: '320px',
     display: 'flex',
     flexDirection: 'column',

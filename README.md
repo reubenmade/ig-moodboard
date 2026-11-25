@@ -35,6 +35,14 @@ Everything that talks to a platform goes through `backend/src/services/platformG
 
 Tune with `DOWNLOAD_GAP_SECONDS` / `DOWNLOAD_USER_GAP_SECONDS` (see `.env.example`).
 
+## Saving from the iPhone share sheet
+
+Settings → iPhone Share Sheet creates an API key (shown once; only its hash is stored) and shows
+the Shortcut setup. The Shortcut POSTs the shared text to `/api/quick-add` with
+`Authorization: Bearer <key>`; the first link in it is saved. Keys work on that endpoint only —
+the rest of the API still needs a logged-in session, and keys can only be created or revoked
+from a session.
+
 ## Updating yt-dlp
 
 The version is pinned in `backend/Dockerfile` (`ARG YT_DLP_VERSION`). Extractors for TikTok and

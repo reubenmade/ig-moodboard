@@ -96,6 +96,7 @@ export default function AddVideoModal({ onSuccess, onClose }) {
         border: 'var(--border)',
         padding: '32px',
         width: '480px',
+        maxWidth: 'calc(100vw - 32px)',
         maxWidth: '90vw',
       }}>
         <p className="label" style={{ marginBottom: '16px' }}>Add Video</p>

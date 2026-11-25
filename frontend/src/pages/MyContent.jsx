@@ -170,7 +170,7 @@ export default function MyContent() {
           @{status.igUsername}
         </span>
         <span className="label">via {status.pageName}</span>
-        <div style={{ marginLeft: 'auto', display: 'flex', gap: '8px' }}>
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
           {(!syncJob || syncJob.status !== 'running') && (
             <>
               <button className="primary" onClick={() => handleSync(false)}>Sync Now</button>
@@ -180,9 +180,39 @@ export default function MyContent() {
             </>
           )}
           {syncJob?.status === 'running' && <button onClick={handleCancelSync}>Cancel</button>}
+          <a
+            href={metaOauthStartUrl}
+            title="Log in to Facebook again to get a fresh token"
+            style={{
+              fontFamily: 'var(--font-mono)', fontSize: '10px', letterSpacing: '0.08em', textTransform: 'uppercase',
+              border: 'var(--border)', padding: '6px 12px', textDecoration: 'none', color: 'var(--color-black)',
+            }}
+          >
+            Reconnect
+          </a>
           <button onClick={handleDisconnect}>Disconnect</button>
         </div>
       </div>
+
+      {(status.needsReconnect || /Reconnect/.test(syncJob?.error || '')) && (
+        <div style={{
+          padding: '12px 24px', borderBottom: 'var(--border)', background: '#fff4e5',
+          display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap',
+          fontFamily: 'var(--font-mono)', fontSize: '10px', lineHeight: 1.6,
+        }}>
+          <span style={{ flex: 1, minWidth: '200px' }}>
+            Meta has expired this app's access to your Instagram insights. This is separate from
+            your Instagram login, so the rest of the app keeps working. Log in again to restore syncing —
+            your saved posts and history are kept.
+          </span>
+          <a href={metaOauthStartUrl} className="primary" style={{
+            background: 'var(--color-black)', color: 'var(--color-white)', padding: '8px 16px',
+            textDecoration: 'none', letterSpacing: '0.08em', textTransform: 'uppercase', whiteSpace: 'nowrap',
+          }}>
+            Reconnect
+          </a>
+        </div>
+      )}
 
       {syncJob && (
         <div style={{ padding: '10px 24px', borderBottom: 'var(--border)', background: 'var(--color-white)' }}>

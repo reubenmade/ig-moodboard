@@ -152,6 +152,49 @@ db.exec(`
   }
 }
 
+// API keys for non-browser clients (e.g. the iOS share sheet). Only a SHA-256
+// hash is stored; the key itself is shown once, when it is created.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+  );
+`);
+
+export function insertApiKey({ id, name, key_hash, prefix }) {
+  db.prepare('INSERT INTO api_keys (id, name, key_hash, prefix, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run(id, name, key_hash, prefix, new Date().toISOString());
+}
+
+export function listApiKeys() {
+  return db.prepare('SELECT id, name, prefix, created_at, last_used_at FROM api_keys ORDER BY created_at DESC').all();
+}
+
+export function findApiKeyByHash(keyHash) {
+  return db.prepare('SELECT id, name FROM api_keys WHERE key_hash = ?').get(keyHash) || null;
+}
+
+export function touchApiKey(id) {
+  db.prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?').run(new Date().toISOString(), id);
+}
+
+export function deleteApiKey(id) {
+  return db.prepare('DELETE FROM api_keys WHERE id = ?').run(id).changes > 0;
+}
+
+// Migrate meta_connection: remember when Meta rejected the stored token, so the UI
+// can ask for a reconnect instead of failing every sync.
+{
+  const cols = db.pragma('table_info(meta_connection)').map((c) => c.name);
+  if (!cols.includes('token_error')) {
+    db.exec(`ALTER TABLE meta_connection ADD COLUMN token_error TEXT`);
+  }
+}
+
 // --- Accounts ---
 
 export function upsertAccount({ id, username, display_name, ig_username, tt_username, avatar_url, ig_user_id }) {
@@ -373,6 +416,11 @@ export function upsertMetaConnection(fields) {
     );
   }
   return getMetaConnection();
+}
+
+export function setMetaTokenError(message) {
+  db.prepare("UPDATE meta_connection SET token_error = ?, updated_at = ? WHERE id = 'default'")
+    .run(message || null, new Date().toISOString());
 }
 
 export function getMetaConnection() {

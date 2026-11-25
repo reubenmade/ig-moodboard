@@ -123,6 +123,7 @@ function AddAccountModal({ onClose, onSuccess }) {
         background: 'var(--color-white)',
         border: 'var(--border)',
         width: '440px',
+        maxWidth: 'calc(100vw - 32px)',
         padding: '24px',
       }}>
         <h2 style={{

@@ -41,6 +41,7 @@ export default function Login({ onLogin }) {
         flexDirection: 'column',
         gap: '16px',
         width: '280px',
+        maxWidth: 'calc(100vw - 32px)',
       }}>
         <div style={{
           fontFamily: 'var(--font-mono)',

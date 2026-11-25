@@ -199,6 +199,7 @@ export default function VideoPane({ videoId, onClose }) {
         position: 'fixed',
         top: 0, right: 0, bottom: 0,
         width: '420px',
+        maxWidth: '100vw',
         background: 'var(--color-white)',
         borderLeft: 'var(--border)',
         zIndex: 201,

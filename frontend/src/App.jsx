@@ -82,7 +82,7 @@ function Nav() {
   if (isVideoEditor || isNoteEditor) return null;
 
   return (
-    <header style={{
+    <header className="app-nav" style={{
       borderBottom: 'var(--border)',
       background: 'var(--color-white)',
       padding: '0 24px',
@@ -105,7 +105,7 @@ function Nav() {
       }}>
         IG MSB
       </NavLink>
-      <nav style={{ display: 'flex', gap: 0 }}>
+      <nav className="app-nav-links" style={{ display: 'flex', gap: 0 }}>
         {[
           { to: '/', label: 'Videos' },
           { to: '/notes', label: 'Notes' },
