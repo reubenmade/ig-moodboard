@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 
 export default function Login({ onLogin }) {
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -13,13 +14,13 @@ export default function Login({ onLogin }) {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ username, password }),
       });
       if (res.ok) {
         onLogin();
       } else {
         const data = await res.json().catch(() => ({}));
-        setError(data.error || 'Invalid password');
+        setError(data.error || 'Invalid username or password');
       }
     } catch {
       setError('Connection error');
@@ -56,11 +57,37 @@ export default function Login({ onLogin }) {
         </div>
 
         <input
+          type="text"
+          name="username"
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          placeholder="Username"
+          autoComplete="username"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          autoFocus
+          required
+          style={{
+            fontFamily: 'var(--font-mono)',
+            fontSize: '12px',
+            padding: '8px 12px',
+            border: 'var(--border)',
+            background: 'var(--color-white)',
+            color: 'var(--color-black)',
+            outline: 'none',
+            width: '100%',
+            boxSizing: 'border-box',
+          }}
+        />
+
+        <input
           type="password"
+          name="password"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           placeholder="Password"
-          autoFocus
+          autoComplete="current-password"
           required
           style={{
             fontFamily: 'var(--font-mono)',

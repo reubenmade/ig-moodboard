@@ -86,6 +86,29 @@ No new service and no cron job. The timers start with the backend.
 `reels_skip_rate` and the watch-time fields are also described on the MCP tools
 themselves (`list_posts`, `get_post`).
 
+## Login and the MCP connector
+
+The web app signs in with `AUTH_USERNAME` + `AUTH_PASSWORD`. If `AUTH_USERNAME` is unset the
+backend only checks the password (and logs a warning), so adding the username is not a breaking
+change. Login sessions are stored in `sessions.sqlite` on the data volume, so a restart or deploy
+doesn't sign you out. They last 30 days, and changing `SESSION_SECRET` signs everyone out.
+
+The MCP server accepts two kinds of bearer token on `/mcp`:
+
+- **Static:** `MCP_AUTH_TOKEN` (Claude Code, curl).
+- **OAuth:** for Claude.ai / Claude Desktop custom connectors. Add a connector with the URL
+  `<MCP_PUBLIC_URL>/mcp` and no client ID. Claude registers itself and opens the browser:
+  - With `VINSPO_APP_URL` set on the mcp container, you land on the app's `/mcp-authorize` page.
+    Already signed in → click **Approve**. Not signed in → the normal app login, then Approve.
+    The backend signs the approval with a key derived from `MCP_AUTH_TOKEN`, so it needs
+    `MCP_AUTH_TOKEN` and `MCP_PUBLIC_URL` too.
+  - Without it, the MCP server shows its own username/password form (`AUTH_USERNAME` /
+    `AUTH_PASSWORD` on the mcp container; `MCP_AUTH_TOKEN` as the password if those are unset).
+
+OAuth state is stateless (HMAC-signed client IDs, codes and tokens, key derived from
+`MCP_AUTH_TOKEN`), so connectors keep working across restarts and deploys. Access tokens last a
+day and refresh silently for up to a year. Changing `MCP_AUTH_TOKEN` signs every client out.
+
 ## How downloads are throttled
 
 Everything that talks to a platform goes through `backend/src/services/platformGuard.js`:

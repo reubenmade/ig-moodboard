@@ -16,9 +16,11 @@ import metaRouter from './routes/meta.js';
 import analyticsRouter from './routes/analytics.js';
 import apiKeysRouter from './routes/apiKeys.js';
 import quickAddRouter from './routes/quickAdd.js';
+import mcpApprovalRouter from './routes/mcpApproval.js';
 import { requireAuth, requireSessionOrApiKey } from './middleware/auth.js';
 import { scheduleMetaRefresh } from './services/metaSync.js';
 import { coversDir } from './services/covers.js';
+import { SqliteSessionStore } from './services/sessionStore.js';
 
 // Initialise DB (side-effect import creates tables)
 import './services/db.js';
@@ -34,6 +36,7 @@ if (corsOrigin) {
 }
 
 app.use(session({
+  store: new SqliteSessionStore(),
   secret: process.env.SESSION_SECRET || 'dev-secret-change-in-production',
   resave: false,
   saveUninitialized: false,
@@ -73,6 +76,7 @@ app.use('/api/notes', notesRouter);
 app.use('/api/accounts', accountsRouter);
 app.use('/api/settings', settingsRouter);
 app.use('/api/api-keys', apiKeysRouter);
+app.use('/api/mcp-approval', mcpApprovalRouter);
 app.use('/api/meta', metaRouter);
 app.use('/api/analytics', analyticsRouter);
 
