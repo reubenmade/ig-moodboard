@@ -1,51 +1,171 @@
-import { randomUUID, randomBytes, createHash } from 'crypto';
+import { randomBytes, createHash, createHmac, timingSafeEqual } from 'crypto';
 
-// Minimal single-user OAuth 2.1 authorization server, just enough to satisfy MCP clients
-// (Claude Desktop/Claude.ai) that only support OAuth for remote connectors — not a real
-// multi-user auth system. The "password" gating the one-time browser authorize screen is
-// the same shared secret as the static bearer token (MCP_AUTH_TOKEN); there is only ever
-// one legitimate user of this server.
-const PASSWORD = process.env.MCP_AUTH_TOKEN;
-
-const clients = new Map();       // client_id -> { redirect_uris, client_name }
-const authCodes = new Map();     // code -> { clientId, redirectUri, codeChallenge, expiresAt }
-const accessTokens = new Map();  // access_token -> { clientId, expiresAt }
-const refreshTokens = new Map(); // refresh_token -> { clientId }
+// Minimal single-user OAuth 2.1 authorization server for MCP clients (Claude.ai / Claude
+// Desktop custom connectors) that only speak OAuth.
+//
+// Everything is STATELESS: client IDs, authorization codes, access tokens and refresh tokens
+// are HMAC-signed blobs. Nothing is held in memory that a restart could lose. That matters
+// because every merge to main redeploys this container — with in-memory maps, each deploy
+// forgot the registered client and every issued token, so Claude.ai's next call got
+// "Unknown client" / 401 and the connector had to be removed and re-added.
+//
+// Revoking everything: change MCP_AUTH_TOKEN (the signing key is derived from it).
+//
+// The browser authorize screen asks for a username + password:
+//   - AUTH_USERNAME / AUTH_PASSWORD (the same login as the web app), when set for this container;
+//   - otherwise password = MCP_AUTH_TOKEN (username checked only if AUTH_USERNAME is set).
 
 const CODE_TTL_MS = 5 * 60 * 1000;
-const ACCESS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+const ACCESS_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;        // 1 day; clients refresh silently
+const REFRESH_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 1 year, renewed on every refresh
+
+let SIGNING_KEY;
+function signingKey() {
+  if (!SIGNING_KEY) {
+    SIGNING_KEY = createHash('sha256').update(`vinspo-mcp-oauth:${process.env.MCP_AUTH_TOKEN}`).digest();
+  }
+  return SIGNING_KEY;
+}
+
+function sign(payload) {
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const mac = createHmac('sha256', signingKey()).update(body).digest('base64url');
+  return `${body}.${mac}`;
+}
+
+/** Returns the payload if the signature is valid, the type matches and it hasn't expired. */
+function verify(token, type) {
+  if (typeof token !== 'string') return null;
+  const dot = token.indexOf('.');
+  if (dot <= 0) return null;
+  const body = token.slice(0, dot);
+  const mac = Buffer.from(token.slice(dot + 1));
+  const expected = Buffer.from(createHmac('sha256', signingKey()).update(body).digest('base64url'));
+  if (mac.length !== expected.length || !timingSafeEqual(mac, expected)) return null;
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (payload.t !== type) return null;
+  if (payload.exp && payload.exp < Date.now()) return null;
+  return payload;
+}
+
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a ?? ''));
+  const y = Buffer.from(String(b ?? ''));
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+function checkCredentials(username, password) {
+  const expectedUser = process.env.AUTH_USERNAME;
+  const expectedPass = process.env.AUTH_PASSWORD || process.env.MCP_AUTH_TOKEN;
+  // Evaluate both so timing doesn't reveal which half was wrong.
+  const userOk = expectedUser ? safeEqual((username || '').trim(), expectedUser) : true;
+  const passOk = safeEqual(password, expectedPass);
+  return userOk && passOk;
+}
+
+// Brute-force guard. Single-user server, so a global failure budget is simplest and can't be
+// bypassed by spoofing X-Forwarded-For.
+const MAX_FAILURES = 10;
+const FAILURE_WINDOW_MS = 15 * 60 * 1000;
+let failures = [];
+function tooManyFailures() {
+  const cutoff = Date.now() - FAILURE_WINDOW_MS;
+  failures = failures.filter((t) => t > cutoff);
+  return failures.length >= MAX_FAILURES;
+}
+
+// Codes are single-use. This set only needs to outlive the 5-minute code TTL, so losing it on
+// a restart is harmless.
+const usedCodes = new Map(); // code-hash -> expiresAt
+function markCodeUsed(code, exp) {
+  const now = Date.now();
+  for (const [k, e] of usedCodes) if (e < now) usedCodes.delete(k);
+  const key = createHash('sha256').update(code).digest('hex');
+  if (usedCodes.has(key)) return false;
+  usedCodes.set(key, exp);
+  return true;
+}
 
 function issueTokens(clientId) {
-  const accessToken = randomBytes(32).toString('hex');
-  const refreshToken = randomBytes(32).toString('hex');
-  accessTokens.set(accessToken, { clientId, expiresAt: Date.now() + ACCESS_TOKEN_TTL_MS });
-  refreshTokens.set(refreshToken, { clientId });
-  return { accessToken, refreshToken };
+  const now = Date.now();
+  return {
+    access_token: sign({ t: 'at', cid: clientId, exp: now + ACCESS_TOKEN_TTL_MS, n: randomBytes(8).toString('hex') }),
+    token_type: 'Bearer',
+    expires_in: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
+    refresh_token: sign({ t: 'rt', cid: clientId, exp: now + REFRESH_TOKEN_TTL_MS, n: randomBytes(8).toString('hex') }),
+    scope: 'mcp',
+  };
 }
 
 export function isValidOAuthAccessToken(token) {
-  const entry = accessTokens.get(token);
-  if (!entry) return false;
-  if (entry.expiresAt < Date.now()) {
-    accessTokens.delete(token);
-    return false;
-  }
-  return true;
+  const p = verify(token, 'at');
+  return !!(p && verify(p.cid, 'c'));
 }
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-export function registerOAuthRoutes(app, { baseUrl }) {
-  app.get('/.well-known/oauth-protected-resource', (req, res) => {
-    res.json({
-      resource: `${baseUrl}/mcp`,
-      authorization_servers: [baseUrl],
-    });
-  });
+/** Client credentials may arrive in the body or (some clients) as HTTP Basic. */
+function clientIdFrom(req) {
+  if (req.body?.client_id) return req.body.client_id;
+  const h = req.headers.authorization || '';
+  if (h.startsWith('Basic ')) {
+    const decoded = Buffer.from(h.slice(6), 'base64').toString('utf8');
+    return decodeURIComponent(decoded.split(':')[0] || '');
+  }
+  return undefined;
+}
 
-  app.get('/.well-known/oauth-authorization-server', (req, res) => {
+function tokenError(res, error, description) {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.status(400).json({ error, ...(description ? { error_description: description } : {}) });
+}
+
+function authorizePage({ clientName, fields, error, username }) {
+  const hidden = Object.entries(fields)
+    .map(([k, v]) => `<input type="hidden" name="${k}" value="${escapeHtml(v ?? '')}" />`)
+    .join('\n    ');
+  const input = 'width:100%;padding:10px;margin-bottom:10px;box-sizing:border-box;font:inherit;border:1px solid #000;';
+  return `<!doctype html>
+<html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Vinspo — authorize</title></head>
+<body style="font-family: ui-monospace, monospace; font-size: 13px; max-width: 360px; margin: 80px auto; padding: 0 16px;">
+  <h3 style="letter-spacing:.06em;text-transform:uppercase;font-size:12px;">Authorize MCP access</h3>
+  <p><strong>${escapeHtml(clientName)}</strong> is requesting read access to your Vinspo analytics.</p>
+  ${error ? `<p style="color:#c00;">${escapeHtml(error)}</p>` : ''}
+  <form method="POST" action="/oauth/authorize">
+    ${hidden}
+    <input type="text" name="username" placeholder="Username" autocomplete="username" autocapitalize="none"
+      value="${escapeHtml(username || '')}" style="${input}" ${username ? '' : 'autofocus'} required />
+    <input type="password" name="password" placeholder="Password" autocomplete="current-password"
+      style="${input}" ${username ? 'autofocus' : ''} required />
+    <button type="submit" style="width:100%;padding:10px;background:#000;color:#fff;border:0;font:inherit;cursor:pointer;">Authorize</button>
+  </form>
+</body></html>`;
+}
+
+export function registerOAuthRoutes(app, { baseUrl }) {
+  const resource = `${baseUrl}/mcp`;
+
+  const protectedResource = (req, res) => {
+    res.json({
+      resource,
+      authorization_servers: [baseUrl],
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['mcp'],
+    });
+  };
+  // RFC 9728: clients try the path-suffixed form first (/.well-known/oauth-protected-resource/mcp).
+  app.get('/.well-known/oauth-protected-resource', protectedResource);
+  app.get('/.well-known/oauth-protected-resource/mcp', protectedResource);
+
+  const authServer = (req, res) => {
     res.json({
       issuer: baseUrl,
       authorization_endpoint: `${baseUrl}/oauth/authorize`,
@@ -57,128 +177,149 @@ export function registerOAuthRoutes(app, { baseUrl }) {
       token_endpoint_auth_methods_supported: ['none'],
       scopes_supported: ['mcp'],
     });
-  });
+  };
+  app.get('/.well-known/oauth-authorization-server', authServer);
+  app.get('/.well-known/oauth-authorization-server/mcp', authServer);
+  app.get('/.well-known/openid-configuration', authServer);
 
-  // Dynamic Client Registration (RFC 7591) — lets the client self-register with no manual
-  // Client ID entry required.
+  // Dynamic Client Registration (RFC 7591). The client_id itself carries the signed
+  // redirect_uris, so a registration survives restarts and redeploys.
   app.post('/oauth/register', (req, res) => {
     const { redirect_uris, client_name } = req.body || {};
-    if (!Array.isArray(redirect_uris) || redirect_uris.length === 0) {
-      return res.status(400).json({ error: 'invalid_client_metadata', error_description: 'redirect_uris is required' });
+    if (!Array.isArray(redirect_uris) || redirect_uris.length === 0 || redirect_uris.some((u) => typeof u !== 'string')) {
+      return res.status(400).json({ error: 'invalid_redirect_uri', error_description: 'redirect_uris is required' });
     }
-    const clientId = randomUUID();
-    clients.set(clientId, { redirect_uris, client_name: client_name || 'MCP Client' });
-    console.log(`[mcp:oauth] registered client "${client_name || 'MCP Client'}" (${clientId}), redirect_uris: ${redirect_uris.join(', ')}`);
+    for (const u of redirect_uris) {
+      try {
+        const url = new URL(u);
+        const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+        // https anywhere, http only on loopback, custom app schemes (desktop clients) allowed.
+        if (['javascript:', 'data:', 'file:', 'vbscript:'].includes(url.protocol)) throw new Error('bad scheme');
+        if (url.protocol === 'http:' && !loopback) throw new Error('http only on loopback');
+      } catch {
+        return res.status(400).json({ error: 'invalid_redirect_uri', error_description: `Invalid redirect_uri: ${u}` });
+      }
+    }
+    const name = String(client_name || 'MCP Client').slice(0, 100);
+    const clientId = sign({ t: 'c', r: redirect_uris, nm: name, iat: Date.now() });
+    console.log(`[mcp:oauth] registered client "${name}", redirect_uris: ${redirect_uris.join(', ')}`);
     res.status(201).json({
       client_id: clientId,
+      client_id_issued_at: Math.floor(Date.now() / 1000),
       redirect_uris,
-      client_name,
+      client_name: name,
       token_endpoint_auth_method: 'none',
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
+      scope: 'mcp',
     });
   });
+
+  function loadClient(clientId, redirectUri) {
+    const client = verify(clientId, 'c');
+    if (!client) return { error: 'Unknown client. Remove the connector in Claude and add it again.' };
+    if (!client.r.includes(redirectUri)) return { error: 'redirect_uri does not match the registered client.' };
+    return { client };
+  }
 
   app.get('/oauth/authorize', (req, res) => {
     const { client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type } = req.query;
-    const client = clients.get(client_id);
-    if (!client || !client.redirect_uris.includes(redirect_uri)) {
-      return res.status(400).send('Unknown client or redirect_uri');
+    const { client, error } = loadClient(client_id, redirect_uri);
+    if (!client) {
+      console.warn(`[mcp:oauth] authorize page rejected — ${error}`);
+      return res.status(400).send(escapeHtml(error));
     }
-    if (response_type !== 'code') {
-      return res.status(400).send('Only response_type=code is supported');
+    if (response_type !== 'code') return res.status(400).send('Only response_type=code is supported');
+    if (!code_challenge || (code_challenge_method && code_challenge_method !== 'S256')) {
+      return res.status(400).send('PKCE with code_challenge_method=S256 is required');
     }
-    res.send(`<!doctype html>
-<html><body style="font-family: monospace; max-width: 400px; margin: 80px auto;">
-  <h3>Authorize MCP access</h3>
-  <p>${escapeHtml(client.client_name)} is requesting access to your analytics data.</p>
-  <form method="POST" action="/oauth/authorize">
-    <input type="hidden" name="client_id" value="${escapeHtml(client_id)}" />
-    <input type="hidden" name="redirect_uri" value="${escapeHtml(redirect_uri)}" />
-    <input type="hidden" name="state" value="${escapeHtml(state || '')}" />
-    <input type="hidden" name="code_challenge" value="${escapeHtml(code_challenge || '')}" />
-    <input type="hidden" name="code_challenge_method" value="${escapeHtml(code_challenge_method || '')}" />
-    <input type="password" name="password" placeholder="Access token" style="width:100%;padding:8px;margin-bottom:8px;box-sizing:border-box;" autofocus />
-    <button type="submit" style="width:100%;padding:8px;">Authorize</button>
-  </form>
-</body></html>`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(authorizePage({
+      clientName: client.nm,
+      fields: { client_id, redirect_uri, state, code_challenge, code_challenge_method: 'S256' },
+    }));
   });
 
   app.post('/oauth/authorize', (req, res) => {
-    const { client_id, redirect_uri, state, code_challenge, code_challenge_method, password } = req.body || {};
-    const client = clients.get(client_id);
-    if (!client || !client.redirect_uris.includes(redirect_uri)) {
-      console.warn(`[mcp:oauth] authorize rejected — unknown client/redirect_uri (client_id: ${client_id})`);
-      return res.status(400).send('Unknown client or redirect_uri');
+    const { client_id, redirect_uri, state, code_challenge, username, password } = req.body || {};
+    const { client, error } = loadClient(client_id, redirect_uri);
+    if (!client) {
+      console.warn(`[mcp:oauth] authorize rejected — ${error}`);
+      return res.status(400).send(escapeHtml(error));
     }
-    if (password !== PASSWORD) {
-      console.warn(`[mcp:oauth] authorize rejected — wrong password (client: ${client.client_name})`);
-      return res.status(401).send('Incorrect access token — go back and try again.');
+    const fields = { client_id, redirect_uri, state, code_challenge, code_challenge_method: 'S256' };
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (tooManyFailures()) {
+      console.warn('[mcp:oauth] authorize rejected — too many failed attempts');
+      return res.status(429).send(authorizePage({ clientName: client.nm, fields, username, error: 'Too many failed attempts. Try again in 15 minutes.' }));
     }
-    const code = randomBytes(24).toString('hex');
-    authCodes.set(code, {
-      clientId: client_id,
-      redirectUri: redirect_uri,
-      codeChallenge: code_challenge,
-      expiresAt: Date.now() + CODE_TTL_MS,
+    if (!checkCredentials(username, password)) {
+      failures.push(Date.now());
+      console.warn(`[mcp:oauth] authorize rejected — wrong username or password (client: ${client.nm})`);
+      return res.status(401).send(authorizePage({ clientName: client.nm, fields, username, error: 'Incorrect username or password.' }));
+    }
+
+    const code = sign({
+      t: 'code',
+      cid: client_id,
+      ru: redirect_uri,
+      cc: code_challenge,
+      exp: Date.now() + CODE_TTL_MS,
+      n: randomBytes(8).toString('hex'),
     });
-    console.log(`[mcp:oauth] authorized client "${client.client_name}" (${client_id}) — code issued`);
+    console.log(`[mcp:oauth] authorized client "${client.nm}" — code issued`);
     const url = new URL(redirect_uri);
     url.searchParams.set('code', code);
     if (state) url.searchParams.set('state', state);
-    res.redirect(url.toString());
+    url.searchParams.set('iss', baseUrl);
+    res.redirect(302, url.toString());
   });
 
   app.post('/oauth/token', (req, res) => {
     const { grant_type } = req.body || {};
+    const clientId = clientIdFrom(req);
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (!verify(clientId, 'c')) {
+      console.warn('[mcp:oauth] token request rejected — unknown client_id');
+      return res.status(401).json({ error: 'invalid_client' });
+    }
 
     if (grant_type === 'authorization_code') {
-      const { code, redirect_uri, code_verifier, client_id } = req.body;
-      const entry = authCodes.get(code);
-      if (!entry || entry.expiresAt < Date.now()) {
+      const { code, redirect_uri, code_verifier } = req.body;
+      const entry = verify(code, 'code');
+      if (!entry) {
         console.warn('[mcp:oauth] token exchange rejected — invalid or expired code');
-        return res.status(400).json({ error: 'invalid_grant' });
+        return tokenError(res, 'invalid_grant', 'Invalid or expired authorization code');
       }
-      authCodes.delete(code); // single use
-      if (entry.redirectUri !== redirect_uri || entry.clientId !== client_id) {
+      if (entry.cid !== clientId || (redirect_uri && entry.ru !== redirect_uri)) {
         console.warn('[mcp:oauth] token exchange rejected — redirect_uri/client_id mismatch');
-        return res.status(400).json({ error: 'invalid_grant' });
+        return tokenError(res, 'invalid_grant', 'redirect_uri or client_id mismatch');
       }
-      if (entry.codeChallenge) {
-        const computed = createHash('sha256').update(code_verifier || '').digest('base64url');
-        if (computed !== entry.codeChallenge) {
-          console.warn('[mcp:oauth] token exchange rejected — PKCE verification failed');
-          return res.status(400).json({ error: 'invalid_grant', error_description: 'PKCE verification failed' });
-        }
+      const computed = createHash('sha256').update(code_verifier || '').digest('base64url');
+      if (!safeEqual(computed, entry.cc)) {
+        console.warn('[mcp:oauth] token exchange rejected — PKCE verification failed');
+        return tokenError(res, 'invalid_grant', 'PKCE verification failed');
       }
-      const { accessToken, refreshToken } = issueTokens(client_id);
-      console.log(`[mcp:oauth] issued access token for client ${client_id}`);
-      return res.json({
-        access_token: accessToken,
-        token_type: 'Bearer',
-        expires_in: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
-        refresh_token: refreshToken,
-      });
+      if (!markCodeUsed(code, entry.exp)) {
+        console.warn('[mcp:oauth] token exchange rejected — code already used');
+        return tokenError(res, 'invalid_grant', 'Authorization code already used');
+      }
+      console.log('[mcp:oauth] issued access token');
+      return res.json(issueTokens(clientId));
     }
 
     if (grant_type === 'refresh_token') {
-      const { refresh_token, client_id } = req.body;
-      const entry = refreshTokens.get(refresh_token);
-      if (!entry || entry.clientId !== client_id) {
+      const entry = verify(req.body.refresh_token, 'rt');
+      if (!entry || entry.cid !== clientId) {
         console.warn('[mcp:oauth] refresh rejected — invalid refresh_token/client_id');
-        return res.status(400).json({ error: 'invalid_grant' });
+        return tokenError(res, 'invalid_grant', 'Invalid or expired refresh token');
       }
-      refreshTokens.delete(refresh_token);
-      const { accessToken, refreshToken } = issueTokens(client_id);
-      console.log(`[mcp:oauth] refreshed access token for client ${client_id}`);
-      return res.json({
-        access_token: accessToken,
-        token_type: 'Bearer',
-        expires_in: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
-        refresh_token: refreshToken,
-      });
+      console.log('[mcp:oauth] refreshed access token');
+      return res.json(issueTokens(clientId));
     }
 
-    res.status(400).json({ error: 'unsupported_grant_type' });
+    return tokenError(res, 'unsupported_grant_type');
   });
 }
