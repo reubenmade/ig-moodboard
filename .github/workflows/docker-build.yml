@@ -26,7 +26,9 @@ jobs:
           node-version: 20
       - name: Backend unit tests
         working-directory: backend
-        run: npm test
+        run: |
+          npm ci
+          npm test
 
   verify:
     name: Build and health-check ${{ matrix.service }}

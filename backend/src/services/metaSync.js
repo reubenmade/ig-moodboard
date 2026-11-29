@@ -5,21 +5,37 @@ import {
   setMetaTokenError,
   upsertIgMedia,
   setIgMediaManifestId,
+  setIgMediaDuration,
+  setIgMediaThumbnailPath,
+  markThumbnailChecked,
   insertMediaInsightSnapshot,
-  insertAccountInsightSnapshot,
   listAllIgMediaIds,
+  listRecentIgMedia,
+  listSnapshotMarkers,
+  listMediaNeedingCovers,
+  listMediaNeedingComments,
+  listMediaMissingDuration,
+  replaceMediaComments,
+  setMediaCommentsError,
+  markAllCommentsBlocked,
+  getSyncState,
+  setSyncState,
 } from './db.js';
 import { canonicalizeUrl } from './canonicalize.js';
-import { listManifests, initVideoDir, writeManifest } from './storage.js';
+import { listManifests, initVideoDir, writeManifest, readManifest } from './storage.js';
 import { downloadAndProcess } from './pipeline.js';
 import {
   listMedia,
   getMediaInsights,
-  getAccountInsights,
-  getAccountProfile,
+  getMediaFields,
+  listMediaComments,
   refreshLongLivedToken,
   isAuthError,
+  isCommentsPermissionError,
 } from './metaGraph.js';
+import { nextSnapshotPlan, SNAPSHOT_WINDOW_MS, coverSourceUrl, COMMENTS_PERMISSION_NOTE } from './igInsights.js';
+import { syncAccountInsights } from './accountInsightsSync.js';
+import { persistRemoteCover } from './covers.js';
 
 const RECONNECT_MESSAGE = 'Instagram connection expired — click Reconnect to log in to Facebook again.';
 
@@ -33,7 +49,10 @@ function handleAuthFailure(err) {
 // In-memory job store, mirrors the pattern in routes/accounts.js
 const syncJobs = new Map();
 
-const RECENT_REFRESH_WINDOW_MS = 60 * 24 * 60 * 60 * 1000; // 60 days — insights keep moving for weeks after posting
+// Only one sync touches the Graph API at a time. A scheduled pass does not
+// queue behind a long one — the next tick tries again.
+let syncDepth = 0;
+let syncGate = Promise.resolve();
 
 export function getSyncJob(jobId) {
   return syncJobs.get(jobId);
@@ -61,7 +80,26 @@ export function startMetaSync({ full = false, maxAgeDays = null } = {}) {
   return jobId;
 }
 
-export async function runMetaSync(job, { full = false, maxAgeDays = null } = {}) {
+export async function runMetaSync(job, options = {}) {
+  if (options.scheduled && syncDepth > 0) {
+    job.status = 'skipped';
+    job.phase = 'done';
+    return;
+  }
+  syncDepth++;
+  const prev = syncGate;
+  let release;
+  syncGate = new Promise((resolve) => { release = resolve; });
+  try {
+    await prev;
+    await runMetaSyncBody(job, options);
+  } finally {
+    syncDepth--;
+    release();
+  }
+}
+
+async function runMetaSyncBody(job, { full = false, maxAgeDays = null, refreshAccountDays = 3, accountBackfillDays = 3 } = {}) {
   const conn = getMetaConnection();
   if (!conn || !conn.access_token) {
     job.status = 'error';
@@ -104,19 +142,18 @@ export async function runMetaSync(job, { full = false, maxAgeDays = null } = {})
     }
     after = nextAfter;
     // Incremental runs stop paging once we reach media we've already seen — we still
-    // process the page we're on (to refresh recent insights) but don't fetch further back.
+    // process the page we're on (new posts, fresh cover URLs) but don't fetch further back.
+    // Insight checkpoints for older posts are taken from the database, not from this page.
   } while (after && (full || !hitKnown) && !hitCutoff);
 
   job.total = allMedia.length;
   job.phase = 'syncing';
 
-  const now = Date.now();
   for (const media of allMedia) {
     if (job.cancelled) break;
 
     const isNew = !knownIds.has(media.id);
     const postedAt = media.timestamp || null;
-    const isRecent = postedAt ? (now - new Date(postedAt).getTime()) < RECENT_REFRESH_WINDOW_MS : false;
 
     let manifestId = null;
     if (isNew && media.permalink) {
@@ -159,13 +196,14 @@ export async function runMetaSync(job, { full = false, maxAgeDays = null } = {})
       media_type: media.media_type,
       media_product_type: media.media_product_type,
       posted_at: postedAt,
-      thumbnail_url: media.thumbnail_url,
+      thumbnail_url: coverSourceUrl(media),
     });
     if (manifestId) setIgMediaManifestId(media.id, manifestId);
 
-    if (isNew || isRecent) {
-      const metrics = await getMediaInsights(media.id, media.media_product_type, conn.access_token);
-      if (metrics) insertMediaInsightSnapshot(media.id, metrics);
+    // First observation only. Later checkpoints are taken by captureDueSnapshots,
+    // which looks at every post in the window, not just this page of the feed.
+    if (isNew && media.media_product_type !== 'CAROUSEL_ALBUM') {
+      await takeSnapshot(media.id, media.media_product_type, postedAt, [], conn.access_token);
     }
 
     if (isNew) job.queued++;
@@ -173,15 +211,23 @@ export async function runMetaSync(job, { full = false, maxAgeDays = null } = {})
     job.done++;
   }
 
-  // Account-level daily snapshot
   try {
-    const since = Math.floor((now - 7 * 24 * 60 * 60 * 1000) / 1000);
-    const until = Math.floor(now / 1000);
-    const accountMetrics = await getAccountInsights(conn.ig_user_id, conn.access_token, since, until);
-    const profile = await getAccountProfile(conn.ig_user_id, conn.access_token);
-    insertAccountInsightSnapshot({ ...accountMetrics, followers_count: profile.followers_count ?? null });
+    await captureDueSnapshots(conn, { limit: 20 });
+    await backfillDurationsFromManifests(30);
+    await persistMissingCovers(conn, 10);
+    await syncMissingComments(conn, 8);
+    const refreshDays = refreshAccountDays;
+    const backfillDays = accountBackfillDays;
+    if (refreshDays > 0 || backfillDays > 0) {
+      await syncAccountInsights(conn, { refreshRecentDays: refreshDays, backfillDays });
+    }
   } catch (err) {
-    console.warn('[metaSync] account insights snapshot failed:', err.message);
+    if (handleAuthFailure(err)) {
+      job.status = 'error';
+      job.error = RECONNECT_MESSAGE;
+      return;
+    }
+    console.warn('[metaSync] post-sync insight pass failed:', err.message);
   }
 
   // A sync that got this far had a working token.
@@ -214,26 +260,201 @@ async function maybeRefreshToken() {
 }
 
 let refreshTimer = null;
+let snapshotTimer = null;
+
+function blankJob() {
+  return {
+    status: 'running', phase: 'listing', total: 0, done: 0, queued: 0, skipped: 0,
+    error: null, cancelled: false, startedAt: new Date().toISOString(),
+  };
+}
 
 export function scheduleMetaRefresh() {
-  const run = async () => {
+  const daily = async () => {
     const conn = getMetaConnection();
     if (!conn || !conn.access_token) return;
     await maybeRefreshToken();
-    const job = { status: 'running', phase: 'listing', total: 0, done: 0, queued: 0, skipped: 0, error: null, cancelled: false, startedAt: new Date().toISOString() };
+    const job = blankJob();
     try {
-      await runMetaSync(job, { full: false });
-      console.log(`[metaSync] daily refresh done — ${job.queued} new, ${job.skipped} refreshed`);
+      // Refresh the last few account days (insights lag up to 48h) and keep
+      // walking the historical backfill. Per-post checkpoints run here too.
+      await runMetaSync(job, { full: false, scheduled: true, refreshAccountDays: 3, accountBackfillDays: 3 });
+      console.log(`[metaSync] daily refresh ${job.status} — ${job.queued} new, ${job.skipped} already known`);
     } catch (err) {
       if (!handleAuthFailure(err)) console.error('[metaSync] daily refresh failed:', err.message);
     }
   };
 
-  // Run once shortly after startup, then every 24h.
-  setTimeout(run, 60 * 1000);
-  refreshTimer = setInterval(run, 24 * 60 * 60 * 1000);
+  // Discover new posts often enough to hit +1h / +3h, and continue the
+  // account-insight backfill. No cron: this is a timer in the API process.
+  const tick = async () => {
+    const conn = getMetaConnection();
+    if (!conn || !conn.access_token) return;
+    const job = blankJob();
+    try {
+      await runMetaSync(job, { full: false, scheduled: true, refreshAccountDays: 0, accountBackfillDays: backfillDaysPerTick() });
+      if (job.status !== 'skipped') {
+        console.log(`[metaSync] insight tick ${job.status} — ${job.queued} new`);
+      }
+    } catch (err) {
+      if (!handleAuthFailure(err)) console.error('[metaSync] insight tick failed:', err.message);
+    }
+  };
+
+  setTimeout(daily, 60 * 1000);
+  refreshTimer = setInterval(daily, 24 * 60 * 60 * 1000);
+  setTimeout(tick, 90 * 1000);
+  snapshotTimer = setInterval(tick, snapshotIntervalMs());
+}
+
+function snapshotIntervalMs() {
+  const minutes = Number(process.env.INSIGHT_SNAPSHOT_INTERVAL_MINUTES || 15);
+  if (!Number.isFinite(minutes) || minutes < 1) return 15 * 60 * 1000;
+  return minutes * 60 * 1000;
+}
+
+function backfillDaysPerTick() {
+  const n = Number(process.env.ACCOUNT_INSIGHTS_DAYS_PER_TICK || 3);
+  if (!Number.isFinite(n) || n < 0) return 3;
+  return Math.floor(n);
 }
 
 export function stopMetaRefresh() {
   if (refreshTimer) clearInterval(refreshTimer);
+  if (snapshotTimer) clearInterval(snapshotTimer);
+}
+
+const INSIGHT_LAG_MS = 48 * 60 * 60 * 1000;
+
+// { called, stored } — called means a Graph request was made. Empty responses
+// inside the 48h lag window are not stored, so the checkpoint is retried later.
+// After that, an empty response is stored so we don't call again every tick.
+async function takeSnapshot(mediaId, mediaProductType, postedAt, snapshots, token) {
+  if (mediaProductType === 'CAROUSEL_ALBUM') return { called: false, stored: false };
+  const plan = nextSnapshotPlan({ postedAt, snapshots, now: Date.now(), windowMs: SNAPSHOT_WINDOW_MS });
+  if (!plan) return { called: false, stored: false };
+  const metrics = await getMediaInsights(mediaId, mediaProductType, token);
+  if (!metrics) {
+    const age = postedAt ? Date.now() - new Date(postedAt).getTime() : INSIGHT_LAG_MS + 1;
+    if (age > INSIGHT_LAG_MS) {
+      insertMediaInsightSnapshot(mediaId, {
+        insights_unavailable: true,
+        insights_note: 'The Graph API returned no insight values for this post at this checkpoint. Stories expire after 24 hours; other empties are a lag (up to 48h) or an unsupported metric.',
+      }, { checkpoint: plan.checkpoint, missed: plan.missed, late: plan.late });
+    }
+    return { called: true, stored: false };
+  }
+  insertMediaInsightSnapshot(mediaId, metrics, {
+    checkpoint: plan.checkpoint,
+    missed: plan.missed,
+    late: plan.late,
+  });
+  return { called: true, stored: true };
+}
+
+// Posts due for +1h/+3h/+12h/+24h/+48h/daily. Newest first, so a fresh Reel's
+// early checkpoints are not stuck behind a backlog of older daily points.
+export async function captureDueSnapshots(conn, { limit = 20 } = {}) {
+  const since = new Date(Date.now() - SNAPSHOT_WINDOW_MS).toISOString();
+  const media = listRecentIgMedia(since);
+  const markers = listSnapshotMarkers(since);
+  const byMedia = new Map();
+  for (const row of markers) {
+    const list = byMedia.get(row.mediaId) || [];
+    list.push({ fetchedAt: row.fetchedAt, checkpoint: row.checkpoint });
+    byMedia.set(row.mediaId, list);
+  }
+  let taken = 0;
+  let calls = 0;
+  for (const item of media) {
+    if (calls >= limit) break;
+    if (item.media_product_type === 'CAROUSEL_ALBUM') continue;
+    const result = await takeSnapshot(
+      item.id,
+      item.media_product_type,
+      item.posted_at,
+      byMedia.get(item.id) || [],
+      conn.access_token,
+    );
+    if (result.called) calls++;
+    if (result.stored) taken++;
+  }
+  if (taken > 0) console.log(`[metaSync] stored ${taken} insight checkpoint(s)`);
+  return taken;
+}
+
+async function backfillDurationsFromManifests(limit) {
+  const rows = listMediaMissingDuration(limit);
+  for (const row of rows) {
+    try {
+      const manifest = await readManifest(row.manifest_id);
+      if (manifest?.duration != null) setIgMediaDuration(row.id, manifest.duration);
+    } catch { /* not on disk */ }
+  }
+}
+
+// Refresh CDN URLs in a batch, then save a local copy. URLs expire; the file does not.
+export async function persistMissingCovers(conn, limit = 10) {
+  const olderThan = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const rows = listMediaNeedingCovers(limit, olderThan);
+  if (rows.length === 0) return 0;
+  let fields = {};
+  try {
+    fields = await getMediaFields(rows.map((r) => r.id), conn.access_token);
+  } catch (err) {
+    if (isAuthError(err)) throw err;
+    console.warn('[metaSync] cover field refresh failed:', err.message);
+    fields = {};
+  }
+  let saved = 0;
+  for (const row of rows) {
+    const remote = fields[row.id] || {};
+    const url = coverSourceUrl({
+      thumbnail_url: remote.thumbnail_url || row.thumbnail_url,
+      media_url: remote.media_url,
+      media_type: remote.media_type || row.media_type,
+    });
+    if (!url) {
+      markThumbnailChecked(row.id);
+      continue;
+    }
+    try {
+      const path = await persistRemoteCover(row.id, url);
+      if (path) {
+        setIgMediaThumbnailPath(row.id, path);
+        saved++;
+      } else {
+        markThumbnailChecked(row.id);
+      }
+    } catch (err) {
+      markThumbnailChecked(row.id);
+      console.warn(`[metaSync] cover for ${row.id} not saved: ${err.message}`);
+    }
+  }
+  if (saved > 0) console.log(`[metaSync] saved ${saved} cover file(s)`);
+  return saved;
+}
+
+export async function syncMissingComments(conn, limit = 8) {
+  if (getSyncState('comments_blocked') === '1') return 0;
+  const olderThan = new Date(Date.now() - 20 * 60 * 60 * 1000).toISOString();
+  const rows = listMediaNeedingComments(limit, olderThan);
+  let synced = 0;
+  for (const row of rows) {
+    try {
+      const comments = await listMediaComments(row.id, conn.access_token);
+      replaceMediaComments(row.id, comments);
+      synced++;
+    } catch (err) {
+      if (isAuthError(err)) throw err;
+      if (isCommentsPermissionError(err)) {
+        setSyncState('comments_blocked', '1');
+        markAllCommentsBlocked(COMMENTS_PERMISSION_NOTE);
+        console.warn('[metaSync] comment text needs instagram_manage_comments — reconnect Instagram');
+        return synced;
+      }
+      setMediaCommentsError(row.id, `Comment fetch failed: ${err.message}`);
+    }
+  }
+  return synced;
 }

@@ -1,7 +1,7 @@
 import { readManifest, writeManifest, videoFile, framesDir } from './storage.js';
 import { downloadVideo, getVideoDuration, downloadCarousel, platformForUrl } from './downloader.js';
 import { detectShots } from './shotDetector.js';
-import { upsertAccount } from './db.js';
+import { upsertAccount, setIgMediaDurationByManifest } from './db.js';
 import { extractAccountFromUrl } from './canonicalize.js';
 import { scheduleRetry } from './retryQueue.js';
 import { isPermanentError } from './errorClass.js';
@@ -85,6 +85,7 @@ async function processVideo(id, url, retryCount, options) {
     finalManifest.status = 'ready';
     finalManifest.duration = duration;
     finalManifest.shots = shots;
+    try { setIgMediaDurationByManifest(id, duration); } catch { /* insights row may not exist yet */ }
     finalManifest.heroShotId = heroShotId;
     // Clear retry metadata on success
     delete finalManifest.retryCount;

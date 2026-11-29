@@ -7,7 +7,7 @@ import {
   listPages,
   getIgAccountForPage,
 } from '../services/metaGraph.js';
-import { getMetaConnection, upsertMetaConnection, deleteMetaConnection, upsertAccount, setMetaTokenError } from '../services/db.js';
+import { getMetaConnection, upsertMetaConnection, deleteMetaConnection, upsertAccount, setMetaTokenError, clearCommentSyncErrors } from '../services/db.js';
 
 const router = Router();
 
@@ -76,6 +76,8 @@ router.get('/oauth/callback', async (req, res) => {
       token_expires_at: page.access_token ? null : expiresAt,
     });
     setMetaTokenError(null);
+    // A reconnect is what grants instagram_manage_comments to an older token.
+    clearCommentSyncErrors();
 
     // In production, frontend + backend are same-origin (nginx proxies /api internally), so
     // CORS_ORIGIN is intentionally unset there — derive the origin from META_REDIRECT_URI

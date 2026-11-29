@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { join } from 'path';
+import { enrichMediaMetrics } from './igInsights.js';
 
 const DB_PATH = process.env.DB_PATH || join(process.cwd(), 'data', 'db.sqlite');
 
@@ -18,7 +19,16 @@ const MEDIA_SORT_METRICS = new Set([
   'reach', 'views', 'likes', 'comments', 'shares', 'saved', 'total_interactions',
   'follows', 'profile_visits', 'reposts', 'ig_reels_avg_watch_time',
   'ig_reels_video_view_total_time', 'reels_skip_rate',
+  'ig_reels_avg_watch_time_seconds', 'ig_reels_video_view_total_time_seconds',
+  'ig_reels_avg_watch_time_ms', 'ig_reels_video_view_total_time_ms',
 ]);
+
+const SORT_JSON_KEY = {
+  ig_reels_avg_watch_time_seconds: 'ig_reels_avg_watch_time',
+  ig_reels_avg_watch_time_ms: 'ig_reels_avg_watch_time',
+  ig_reels_video_view_total_time_seconds: 'ig_reels_video_view_total_time',
+  ig_reels_video_view_total_time_ms: 'ig_reels_video_view_total_time',
+};
 
 export function listMediaWithLatestInsights({ sortBy, order = 'desc', mediaType, dateFrom, dateTo, limit } = {}) {
   const params = [];
@@ -38,7 +48,8 @@ export function listMediaWithLatestInsights({ sortBy, order = 'desc', mediaType,
 
   const dir = order === 'asc' ? 'ASC' : 'DESC';
   if (sortBy && MEDIA_SORT_METRICS.has(sortBy)) {
-    sql += ` ORDER BY json_extract(latest.metrics, '$.${sortBy}') ${dir}`;
+    const key = SORT_JSON_KEY[sortBy] || sortBy;
+    sql += ` ORDER BY json_extract(latest.metrics, '$.${key}') ${dir}`;
   } else {
     sql += ` ORDER BY m.posted_at ${dir}`;
   }
@@ -52,7 +63,12 @@ export function listMediaWithLatestInsights({ sortBy, order = 'desc', mediaType,
     mediaProductType: row.media_product_type,
     postedAt: row.posted_at,
     manifestId: row.manifest_id,
-    latestMetrics: row.latest_metrics ? JSON.parse(row.latest_metrics) : null,
+    durationSeconds: row.duration_seconds ?? null,
+    thumbnailUrl: row.thumbnail_url || null,
+    coverFile: row.thumbnail_path || null,
+    commentsError: row.comments_error || null,
+    latestMetrics: row.latest_metrics ? enrichMediaMetrics(JSON.parse(row.latest_metrics)) : null,
+    latestFetchedAt: row.latest_fetched_at || null,
   }));
 }
 
@@ -61,9 +77,35 @@ export function getMedia(id) {
 }
 
 export function getMediaInsightHistory(mediaId) {
-  return db.prepare('SELECT fetched_at, metrics FROM ig_media_insights WHERE media_id = ? ORDER BY fetched_at ASC')
+  return db.prepare('SELECT * FROM ig_media_insights WHERE media_id = ? ORDER BY fetched_at ASC')
     .all(mediaId)
-    .map((r) => ({ fetchedAt: r.fetched_at, metrics: JSON.parse(r.metrics) }));
+    .map((r) => {
+      let missed = [];
+      if (r.missed_checkpoints) {
+        try { missed = JSON.parse(r.missed_checkpoints); } catch { missed = []; }
+      }
+      return {
+        fetchedAt: r.fetched_at,
+        checkpoint: r.checkpoint || null,
+        missedCheckpoints: missed,
+        late: !!r.checkpoint_late,
+        metrics: enrichMediaMetrics(JSON.parse(r.metrics)),
+      };
+    });
+}
+
+export function listComments(mediaId) {
+  return db.prepare(`
+    SELECT id, parent_id, username, text, like_count, commented_at
+    FROM ig_comments WHERE media_id = ? ORDER BY commented_at ASC
+  `).all(mediaId).map((r) => ({
+    id: r.id,
+    parentId: r.parent_id,
+    username: r.username,
+    text: r.text,
+    likeCount: r.like_count,
+    commentedAt: r.commented_at,
+  }));
 }
 
 export function listAllMediaWithManifests() {
@@ -72,11 +114,19 @@ export function listAllMediaWithManifests() {
 
 export function listAccountInsights({ dateFrom, dateTo } = {}) {
   const params = [];
-  let sql = 'SELECT fetched_at, metrics FROM ig_account_insights WHERE 1=1';
+  let sql = 'SELECT * FROM ig_account_insights WHERE 1=1';
   if (dateFrom) { sql += ' AND fetched_at >= ?'; params.push(dateFrom); }
   if (dateTo) { sql += ' AND fetched_at <= ?'; params.push(dateTo); }
   sql += ' ORDER BY fetched_at ASC';
-  return db.prepare(sql).all(...params).map((r) => ({ fetchedAt: r.fetched_at, metrics: JSON.parse(r.metrics) }));
+  return db.prepare(sql).all(...params).map((r) => ({
+    fetchedAt: r.fetched_at,
+    // periodEnd is set on daily rows (one UTC day). Older rows from before
+    // daily history have no periodEnd; their metrics are whatever that fetch
+    // returned, which used to be a multi-day total.
+    periodEnd: r.period_end || null,
+    recordedAt: r.recorded_at || null,
+    metrics: JSON.parse(r.metrics),
+  }));
 }
 
 export default db;
