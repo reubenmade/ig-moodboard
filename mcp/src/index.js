@@ -19,8 +19,10 @@ if (!AUTH_TOKEN) {
 if (!process.env.MCP_PUBLIC_URL) {
   console.warn(`MCP_PUBLIC_URL is not set — OAuth metadata will advertise ${PUBLIC_URL}, which remote clients cannot reach.`);
 }
-if (!process.env.AUTH_USERNAME || !process.env.AUTH_PASSWORD) {
-  console.warn('AUTH_USERNAME/AUTH_PASSWORD not set for the MCP container — the OAuth sign-in screen falls back to MCP_AUTH_TOKEN as the password.');
+// Web app URL. When set, OAuth approval happens in the app (one click if already signed in).
+const APP_URL = (process.env.VINSPO_APP_URL || '').replace(/\/+$/, '');
+if (!APP_URL && (!process.env.AUTH_USERNAME || !process.env.AUTH_PASSWORD)) {
+  console.warn('Neither VINSPO_APP_URL nor AUTH_USERNAME/AUTH_PASSWORD is set for the MCP container — the OAuth sign-in screen falls back to MCP_AUTH_TOKEN as the password.');
 }
 
 // One McpServer per request: a shared instance re-connected to concurrent transports can
@@ -46,7 +48,7 @@ app.use(express.urlencoded({ extended: true })); // OAuth token endpoint + our o
 
 app.get('/health', (req, res) => res.json({ ok: true }));
 
-registerOAuthRoutes(app, { baseUrl: PUBLIC_URL });
+registerOAuthRoutes(app, { baseUrl: PUBLIC_URL, appUrl: APP_URL });
 
 app.use('/mcp', (req, res, next) => {
   const header = req.headers.authorization || '';

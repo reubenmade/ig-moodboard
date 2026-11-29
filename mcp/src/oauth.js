@@ -11,11 +11,17 @@ import { randomBytes, createHash, createHmac, timingSafeEqual } from 'crypto';
 //
 // Revoking everything: change MCP_AUTH_TOKEN (the signing key is derived from it).
 //
-// The browser authorize screen asks for a username + password:
-//   - AUTH_USERNAME / AUTH_PASSWORD (the same login as the web app), when set for this container;
-//   - otherwise password = MCP_AUTH_TOKEN (username checked only if AUTH_USERNAME is set).
+// Approval:
+//   - When VINSPO_APP_URL is set, /oauth/authorize hands off to the web app
+//     (<app>/mcp-authorize). If you're already signed in there it's one click on Approve;
+//     otherwise the app's normal username/password login comes first. The app's backend signs
+//     the approval with the same key (it also gets MCP_AUTH_TOKEN) and sends the browser back
+//     to /oauth/approved here, which issues the code.
+//   - Without VINSPO_APP_URL, this server shows its own username/password form
+//     (AUTH_USERNAME / AUTH_PASSWORD, or MCP_AUTH_TOKEN as the password if those aren't set).
 
 const CODE_TTL_MS = 5 * 60 * 1000;
+const APPROVAL_REQUEST_TTL_MS = 15 * 60 * 1000; // time to sign in to the app and click Approve
 const ACCESS_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;        // 1 day; clients refresh silently
 const REFRESH_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 1 year, renewed on every refresh
 
@@ -150,7 +156,23 @@ function authorizePage({ clientName, fields, error, username }) {
 </body></html>`;
 }
 
-export function registerOAuthRoutes(app, { baseUrl }) {
+function issueCodeRedirect(res, { baseUrl, clientId, redirectUri, state, codeChallenge }) {
+  const code = sign({
+    t: 'code',
+    cid: clientId,
+    ru: redirectUri,
+    cc: codeChallenge,
+    exp: Date.now() + CODE_TTL_MS,
+    n: randomBytes(8).toString('hex'),
+  });
+  const url = new URL(redirectUri);
+  url.searchParams.set('code', code);
+  if (state) url.searchParams.set('state', state);
+  url.searchParams.set('iss', baseUrl);
+  return res.redirect(302, url.toString());
+}
+
+export function registerOAuthRoutes(app, { baseUrl, appUrl }) {
   const resource = `${baseUrl}/mcp`;
 
   const protectedResource = (req, res) => {
@@ -234,6 +256,20 @@ export function registerOAuthRoutes(app, { baseUrl }) {
       return res.status(400).send('PKCE with code_challenge_method=S256 is required');
     }
     res.setHeader('Cache-Control', 'no-store');
+    if (appUrl) {
+      // Hand off to the web app's approval page, which uses the app's own login session.
+      const request = sign({
+        t: 'req',
+        cid: client_id,
+        ru: redirect_uri,
+        st: state || '',
+        cc: code_challenge,
+        nm: client.nm,
+        exp: Date.now() + APPROVAL_REQUEST_TTL_MS,
+      });
+      console.log(`[mcp:oauth] authorize — sending "${client.nm}" to the app for approval`);
+      return res.redirect(302, `${appUrl}/mcp-authorize?request=${encodeURIComponent(request)}`);
+    }
     res.send(authorizePage({
       clientName: client.nm,
       fields: { client_id, redirect_uri, state, code_challenge, code_challenge_method: 'S256' },
@@ -260,20 +296,31 @@ export function registerOAuthRoutes(app, { baseUrl }) {
       return res.status(401).send(authorizePage({ clientName: client.nm, fields, username, error: 'Incorrect username or password.' }));
     }
 
-    const code = sign({
-      t: 'code',
-      cid: client_id,
-      ru: redirect_uri,
-      cc: code_challenge,
-      exp: Date.now() + CODE_TTL_MS,
-      n: randomBytes(8).toString('hex'),
-    });
-    console.log(`[mcp:oauth] authorized client "${client.nm}" — code issued`);
-    const url = new URL(redirect_uri);
-    url.searchParams.set('code', code);
-    if (state) url.searchParams.set('state', state);
-    url.searchParams.set('iss', baseUrl);
-    res.redirect(302, url.toString());
+    console.log(`[mcp:oauth] authorized client "${client.nm}" via password — code issued`);
+    return issueCodeRedirect(res, { baseUrl, clientId: client_id, redirectUri: redirect_uri, state, codeChallenge: code_challenge });
+  });
+
+  // Return leg of the app hand-off. The grant is signed by the app backend after you clicked
+  // Approve (or Deny) while signed in; it wraps the original request.
+  app.get('/oauth/approved', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const grant = verify(req.query.grant, 'grant');
+    const request = grant && verify(grant.req, 'req');
+    if (!request) {
+      console.warn('[mcp:oauth] approval rejected — invalid or expired grant');
+      return res.status(400).send('This approval link is invalid or has expired. Start the connection again from Claude.');
+    }
+    const { client, error } = loadClient(request.cid, request.ru);
+    if (!client) return res.status(400).send(escapeHtml(error));
+    if (!grant.ok) {
+      console.log(`[mcp:oauth] "${client.nm}" denied in the app`);
+      const url = new URL(request.ru);
+      url.searchParams.set('error', 'access_denied');
+      if (request.st) url.searchParams.set('state', request.st);
+      return res.redirect(302, url.toString());
+    }
+    console.log(`[mcp:oauth] authorized client "${client.nm}" via the app — code issued`);
+    return issueCodeRedirect(res, { baseUrl, clientId: request.cid, redirectUri: request.ru, state: request.st, codeChallenge: request.cc });
   });
 
   app.post('/oauth/token', (req, res) => {

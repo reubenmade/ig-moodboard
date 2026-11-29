@@ -17,6 +17,8 @@ services:
       ANALYTICS_MIN_DATE: ${ANALYTICS_MIN_DATE:-}
       DOWNLOAD_GAP_SECONDS: ${DOWNLOAD_GAP_SECONDS:-}
       DOWNLOAD_USER_GAP_SECONDS: ${DOWNLOAD_USER_GAP_SECONDS:-}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
     volumes:
       - app_data:/app/data
     restart: unless-stopped
@@ -36,6 +38,7 @@ services:
       AUTH_USERNAME: ${AUTH_USERNAME:-}
       AUTH_PASSWORD: ${AUTH_PASSWORD:-}
       MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
+      VINSPO_APP_URL: ${VINSPO_APP_URL:-}
       DB_PATH: /app/data/db.sqlite
       VIDEOS_DIR: /app/data/videos
     volumes:

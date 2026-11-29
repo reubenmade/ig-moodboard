@@ -96,9 +96,13 @@ The MCP server accepts two kinds of bearer token on `/mcp`:
 
 - **Static:** `MCP_AUTH_TOKEN` (Claude Code, curl).
 - **OAuth:** for Claude.ai / Claude Desktop custom connectors. Add a connector with the URL
-  `<MCP_PUBLIC_URL>/mcp` and no client ID; Claude registers itself, opens a sign-in screen, and you
-  enter the same username/password as the web app. If the mcp container has no
-  `AUTH_USERNAME`/`AUTH_PASSWORD`, the screen takes `MCP_AUTH_TOKEN` as the password instead.
+  `<MCP_PUBLIC_URL>/mcp` and no client ID. Claude registers itself and opens the browser:
+  - With `VINSPO_APP_URL` set on the mcp container, you land on the app's `/mcp-authorize` page.
+    Already signed in → click **Approve**. Not signed in → the normal app login, then Approve.
+    The backend signs the approval with a key derived from `MCP_AUTH_TOKEN`, so it needs
+    `MCP_AUTH_TOKEN` and `MCP_PUBLIC_URL` too.
+  - Without it, the MCP server shows its own username/password form (`AUTH_USERNAME` /
+    `AUTH_PASSWORD` on the mcp container; `MCP_AUTH_TOKEN` as the password if those are unset).
 
 OAuth state is stateless (HMAC-signed client IDs, codes and tokens, key derived from
 `MCP_AUTH_TOKEN`), so connectors keep working across restarts and deploys. Access tokens last a
