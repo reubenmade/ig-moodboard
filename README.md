@@ -90,7 +90,8 @@ themselves (`list_posts`, `get_post`).
 
 The web app signs in with `AUTH_USERNAME` + `AUTH_PASSWORD`. If `AUTH_USERNAME` is unset the
 backend only checks the password (and logs a warning), so adding the username is not a breaking
-change.
+change. Login sessions are stored in `sessions.sqlite` on the data volume, so a restart or deploy
+doesn't sign you out. They last 30 days, and changing `SESSION_SECRET` signs everyone out.
 
 The MCP server accepts two kinds of bearer token on `/mcp`:
 

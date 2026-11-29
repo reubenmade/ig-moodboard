@@ -20,6 +20,7 @@ import mcpApprovalRouter from './routes/mcpApproval.js';
 import { requireAuth, requireSessionOrApiKey } from './middleware/auth.js';
 import { scheduleMetaRefresh } from './services/metaSync.js';
 import { coversDir } from './services/covers.js';
+import { SqliteSessionStore } from './services/sessionStore.js';
 
 // Initialise DB (side-effect import creates tables)
 import './services/db.js';
@@ -35,6 +36,7 @@ if (corsOrigin) {
 }
 
 app.use(session({
+  store: new SqliteSessionStore(),
   secret: process.env.SESSION_SECRET || 'dev-secret-change-in-production',
   resave: false,
   saveUninitialized: false,
