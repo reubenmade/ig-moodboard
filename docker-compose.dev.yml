@@ -39,6 +39,8 @@ services:
       AUTH_PASSWORD: ${AUTH_PASSWORD:-}
       MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
       VINSPO_APP_URL: ${VINSPO_APP_URL:-}
+      # Reference saves are written by the backend. Default matches the compose service name.
+      BACKEND_URL: ${BACKEND_URL:-http://backend:3001}
       DB_PATH: /app/data/db.sqlite
       VIDEOS_DIR: /app/data/videos
     volumes:

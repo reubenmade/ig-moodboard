@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { BrowserRouter, Routes, Route, NavLink, useLocation, Link } from 'react-router-dom';
 import { getCookieStatus } from './api.js';
 import Library from './pages/Library.jsx';
+import References from './pages/References.jsx';
 import VideoEditor from './pages/VideoEditor.jsx';
 import Notes from './pages/Notes.jsx';
 import NoteEditor from './pages/NoteEditor.jsx';
@@ -109,6 +110,7 @@ function Nav() {
       <nav className="app-nav-links" style={{ display: 'flex', gap: 0 }}>
         {[
           { to: '/', label: 'Videos' },
+          { to: '/references', label: 'References' },
           { to: '/notes', label: 'Notes' },
           { to: '/accounts', label: 'Accounts' },
           { to: '/my-content', label: 'My Content' },
@@ -210,6 +212,7 @@ function AuthenticatedApp() {
       <CookieBanner />
       <Routes>
         <Route path="/" element={<Library />} />
+        <Route path="/references" element={<References />} />
         <Route path="/video/:id" element={<VideoEditor />} />
         <Route path="/notes" element={<Notes />} />
         <Route path="/notes/:id" element={<NoteEditor />} />

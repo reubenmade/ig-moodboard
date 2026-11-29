@@ -124,6 +124,18 @@ Everything that talks to a platform goes through `backend/src/services/platformG
 
 Tune with `DOWNLOAD_GAP_SECONDS` / `DOWNLOAD_USER_GAP_SECONDS` (see `.env.example`).
 
+## Reference posts (other accounts)
+
+Sponsored videos from other creators are saved on the References page and through the MCP server. They are not added to the Videos library, and they are not Reuben's own Instagram posts (`list_posts` is unchanged).
+
+A save stores the URL immediately. Instagram, TikTok and YouTube (including Shorts) are then read with the same yt-dlp pipeline as the library: handle, caption, thumbnail, public counts, and — once the paced download finishes — the video file and transcript. X uses that same path and usually comes back as the link only, because X blocks unauthenticated scraping. Any other http(s) URL is stored as a link. A blocked fetch keeps the URL plus any handle, caption and notes that were typed in.
+
+Tags (for example `brand-deals`, `chatgpt`) and a free-text note sit on each item. Hiding a tag is a saved setting: the References page and `list_external_posts` / `search_external_posts` leave those items out of the default view. Filtering by the tag still returns them.
+
+The MCP process does not write the database. It reads an internal token the backend creates on startup and calls the API at `BACKEND_URL` (default `http://backend:3001`, which is the compose service name). No new API key. The MCP data volume stays read-only.
+
+New MCP tools: `save_external_post`, `tag_external_post`, `update_external_post`, `list_external_posts`, `search_external_posts`, `get_external_post`, `set_hidden_external_tags`.
+
 ## Saving from the iPhone share sheet
 
 Settings → iPhone Share Sheet creates an API key (shown once; only its hash is stored) and shows
