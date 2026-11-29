@@ -9,15 +9,29 @@ const PORT = process.env.PORT || 3002;
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
 // Public URL this service is reachable at — needed for correct OAuth metadata responses
 // (must be the real external URL, not the internal docker-network address).
-const PUBLIC_URL = process.env.MCP_PUBLIC_URL || `http://localhost:${PORT}`;
+const PUBLIC_URL = (process.env.MCP_PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 
 if (!AUTH_TOKEN) {
   console.error('MCP_AUTH_TOKEN is not configured — refusing to start an unauthenticated server.');
   process.exit(1);
 }
 
-const server = new McpServer({ name: 'ig-mood-story-board-analytics', version: '1.0.0' });
-registerTools(server);
+if (!process.env.MCP_PUBLIC_URL) {
+  console.warn(`MCP_PUBLIC_URL is not set — OAuth metadata will advertise ${PUBLIC_URL}, which remote clients cannot reach.`);
+}
+// Web app URL. When set, OAuth approval happens in the app (one click if already signed in).
+const APP_URL = (process.env.VINSPO_APP_URL || '').replace(/\/+$/, '');
+if (!APP_URL && (!process.env.AUTH_USERNAME || !process.env.AUTH_PASSWORD)) {
+  console.warn('Neither VINSPO_APP_URL nor AUTH_USERNAME/AUTH_PASSWORD is set for the MCP container — the OAuth sign-in screen falls back to MCP_AUTH_TOKEN as the password.');
+}
+
+// One McpServer per request: a shared instance re-connected to concurrent transports can
+// route a response to the wrong request.
+function buildServer() {
+  const server = new McpServer({ name: 'ig-mood-story-board-analytics', version: '1.0.0' });
+  registerTools(server);
+  return server;
+}
 
 const app = express();
 // curl/Claude Code bypass CORS entirely, but Claude Desktop/Claude.ai's connector runs in a
@@ -34,7 +48,7 @@ app.use(express.urlencoded({ extended: true })); // OAuth token endpoint + our o
 
 app.get('/health', (req, res) => res.json({ ok: true }));
 
-registerOAuthRoutes(app, { baseUrl: PUBLIC_URL });
+registerOAuthRoutes(app, { baseUrl: PUBLIC_URL, appUrl: APP_URL });
 
 app.use('/mcp', (req, res, next) => {
   const header = req.headers.authorization || '';
@@ -60,7 +74,8 @@ app.all('/mcp', async (req, res) => {
   // Stateless mode requires a fresh transport per request — reusing one across requests
   // throws "Stateless transport cannot be reused across requests" on the second call.
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  res.on('close', () => transport.close());
+  const server = buildServer();
+  res.on('close', () => { transport.close(); server.close(); });
   try {
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);

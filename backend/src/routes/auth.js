@@ -3,6 +3,16 @@ import { timingSafeEqual } from 'crypto';
 
 const router = express.Router();
 
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a ?? ''));
+  const y = Buffer.from(String(b ?? ''));
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+if (process.env.AUTH_PASSWORD && !process.env.AUTH_USERNAME) {
+  console.warn('[auth] AUTH_USERNAME is not set — login checks the password only. Set AUTH_USERNAME to require a username.');
+}
+
 // In-memory rate limiter: max 10 attempts per 15 minutes per IP
 const loginAttempts = new Map();
 const MAX_ATTEMPTS = 10;
@@ -25,25 +35,26 @@ router.post('/login', (req, res) => {
     return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
   }
 
-  const { password } = req.body;
+  const { username, password } = req.body || {};
   const expected = process.env.AUTH_PASSWORD;
+  const expectedUser = process.env.AUTH_USERNAME;
 
   if (!expected) {
     return res.status(500).json({ error: 'AUTH_PASSWORD is not configured on the server' });
   }
 
-  // Use constant-time comparison to prevent timing attacks
-  const a = Buffer.from(password || '');
-  const b = Buffer.from(expected);
-  const match = a.length === b.length && timingSafeEqual(a, b);
+  // Check both halves every time (constant-time) so the response doesn't reveal which was wrong.
+  // If AUTH_USERNAME isn't set yet, only the password is checked (warned at startup).
+  const userOk = expectedUser ? safeEqual((username || '').trim(), expectedUser) : true;
+  const passOk = safeEqual(password, expected);
 
-  if (match) {
+  if (userOk && passOk) {
     loginAttempts.delete(ip); // clear attempts on success
     req.session.authenticated = true;
     return res.json({ ok: true });
   }
 
-  res.status(401).json({ error: 'Invalid password' });
+  res.status(401).json({ error: 'Invalid username or password' });
 });
 
 router.post('/logout', (req, res) => {

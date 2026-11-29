@@ -12,6 +12,7 @@ import MyContent from './pages/MyContent.jsx';
 import Settings from './pages/Settings.jsx';
 import Login from './pages/Login.jsx';
 import SharedNote from './pages/SharedNote.jsx';
+import McpAuthorize from './pages/McpAuthorize.jsx';
 
 const PLATFORM_LABELS = { tiktok: 'TikTok', instagram: 'Instagram' };
 
@@ -198,6 +199,11 @@ function AuthenticatedApp() {
 
   if (!authenticated) {
     return <Login onLogin={() => setAuthenticated(true)} />;
+  }
+
+  // MCP connector consent screen — full page, no app chrome.
+  if (window.location.pathname === '/mcp-authorize') {
+    return <McpAuthorize />;
   }
 
   return (

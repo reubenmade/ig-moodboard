@@ -24,18 +24,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Install backend dependencies
-        working-directory: backend
-        run: npm install
       - name: Backend unit tests
         working-directory: backend
-        run: npm test
-      - name: Install MCP dependencies
-        working-directory: mcp
-        run: npm install
+        run: |
+          npm ci
+          npm test
       - name: MCP unit tests
         working-directory: mcp
-        run: npm test
+        run: |
+          npm ci
+          npm test
 
   verify:
     name: Build and health-check ${{ matrix.service }}

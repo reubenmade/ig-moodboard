@@ -12,13 +12,21 @@ const METRIC_LABELS = {
   follows: 'Follows',
   profile_visits: 'Profile Visits',
   reposts: 'Reposts',
-  ig_reels_avg_watch_time: 'Avg Watch Time (s)',
-  ig_reels_video_view_total_time: 'Total Watch Time (s)',
-  reels_skip_rate: 'Skip Rate (%)',
+  // Graph API values are milliseconds. The label is seconds; formatMetric divides.
+  ig_reels_avg_watch_time: 'Avg watch (s)',
+  ig_reels_video_view_total_time: 'Total watch (s)',
+  reels_skip_rate: 'Skip rate',
 };
 
-function formatMetric(n) {
+const WATCH_TIME_KEYS = new Set(['ig_reels_avg_watch_time', 'ig_reels_video_view_total_time']);
+
+function formatMetric(key, n) {
   if (n == null) return '—';
+  if (WATCH_TIME_KEYS.has(key)) {
+    const seconds = Number(n) / 1000;
+    if (!Number.isFinite(seconds)) return '—';
+    return seconds >= 100 ? seconds.toFixed(0) : seconds.toFixed(seconds >= 10 ? 1 : 2);
+  }
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
   if (n >= 1_000) return (n / 1_000).toFixed(1) + 'K';
   return Number.isInteger(n) ? String(n) : n.toFixed(2);
@@ -57,9 +65,16 @@ export default function IgInsightsPanel({ insights }) {
         {metricKeys.map((key) => (
           <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: '1px' }}>
             <span style={{ fontFamily: 'var(--font-mono)', fontSize: '12px', fontWeight: 700, lineHeight: 1.1 }}>
-              {formatMetric(latest[key])}
+              {formatMetric(key, latest[key])}
             </span>
-            <span className="label">{METRIC_LABELS[key]}</span>
+            <span
+              className="label"
+              title={key === 'reels_skip_rate'
+                ? 'Share of initial views that skipped in the first 3 seconds. Raw API value, not rescaled.'
+                : WATCH_TIME_KEYS.has(key) ? 'Shown in seconds. The API value is milliseconds.' : undefined}
+            >
+              {METRIC_LABELS[key]}
+            </span>
           </div>
         ))}
       </div>

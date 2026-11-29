@@ -20,6 +20,95 @@ docker compose -f docker-compose.dev.yml up --build
 
 Backend tests: `npm test --prefix backend`.
 
+## Instagram analytics (Graph API)
+
+The backend syncs the connected professional account and the MCP server reads
+that database. Media insights are **lifetime totals** — the API forces
+`period=lifetime` — so Vinspo polls and stores each response. It cannot ask
+Meta for the value a Reel had at +1h once that moment has passed.
+
+What the tools return:
+
+| Need | Status | Where it comes from |
+| --- | --- | --- |
+| Retention curve (% still watching by second) | Not in the API | `retentionCurve.available` is `false` on every post. The in-app Retention chart is not on the Graph API. |
+| Snapshots over time (+1h, +3h, +12h, +24h, +48h, then daily) | Stored by Vinspo | `get_post` → `metricsHistory[].checkpoint`. Timer in the backend process, every 15 minutes, for 60 days after publish. |
+| Video duration | Not a media field | `durationSeconds`, measured with ffprobe after the file is downloaded. |
+| Follower vs non-follower reach and views | Account-level only | `get_account_insights` → `reach_by_follow_type`, `views_by_follow_type`. Not available per Reel (`audienceSplit.available` is `false`). |
+| Daily account history | Stored, backfilled | One UTC day per row (`periodEnd`). Walks back ~2 years, or `ANALYTICS_MIN_DATE` if that is later, a few days per tick. |
+| Comment text | Stored when the scope is granted | `get_post` → `comments`. Needs `instagram_manage_comments`. |
+| Cover image | Stored copy | `coverFile` under `ig-covers/` on the data volume. `thumbnailUrl` is the CDN URL and expires. |
+| `reels_skip_rate` | Reel metric | Share of **initial** views that skipped in the **first 3 seconds** (skipped ÷ initial views). Estimated, in development. Raw API number, not rescaled. |
+| Average watch time | Reel metric | `ig_reels_avg_watch_time` is the raw value (milliseconds). `ig_reels_avg_watch_time_seconds` is that divided by 1000. Same for `ig_reels_video_view_total_time`. |
+| Follows / profile visits from a Reel | Not in the API | `follows` and `profile_visits` exist on FEED and STORY only. `followAttribution.available` is `false` for Reels. |
+| Shot labels | Local only | `shots[].label` is typed in Vinspo. Instagram does not send scene labels. |
+| Impression / traffic source (Explore, profile, hashtags) | Not in the API | Closest split is account `reach_by_media_product_type` / `views_by_media_product_type` (REEL, POST, STORY, AD, CAROUSEL). |
+
+Metric names used on `GET /{ig-media-id}/insights`: `reach`, `views`, `likes`,
+`comments`, `shares`, `saved`, `total_interactions`, `reposts`,
+`ig_reels_avg_watch_time`, `ig_reels_video_view_total_time`, `reels_skip_rate`,
+and on FEED/STORY also `follows`, `profile_visits`, `profile_activity`.
+
+Metric names used on `GET /{ig-user-id}/insights`: `reach` and `views` (with
+`breakdown=follow_type`, and `follower_type` as a fallback for views), `reach`
+and `views` with `breakdown=media_product_type`, `accounts_engaged`,
+`follows_and_unfollows` with `breakdown=follow_type`, and `follower_count`
+(time series, last 30 days, accounts with at least 100 followers). The live
+follower total also comes from the user field `followers_count`.
+
+### What you have to do
+
+No new service and no cron job. The timers start with the backend.
+
+1. **Database.** Migrations run when the backend starts. They only add columns
+   and tables (`ig_comments`, `ig_sync_state`, checkpoint columns, `period_end`).
+   Old rows stay. Nothing has to be applied by hand.
+2. **Reconnect Instagram** (My Content → reconnect) after this is deployed.
+   The OAuth scope list now includes `instagram_manage_comments`. Until then,
+   insights still sync and each post's `commentsError` says the scope is missing.
+   In the Meta app, `instagram_manage_comments` has to be available to this
+   app (development mode is enough for an admin/tester of the app). Existing
+   scopes stay: `instagram_basic`, `instagram_manage_insights`,
+   `pages_show_list`, `pages_read_engagement`, `business_management`.
+3. **Optional env** (see `.env.example`): `INSIGHT_SNAPSHOT_INTERVAL_MINUTES`
+   (default 15), `ACCOUNT_INSIGHTS_DAYS_PER_TICK` (default 3), and the existing
+   `ANALYTICS_MIN_DATE` which also stops the account-day walk. No new variable
+   is required, and the production compose file does not need a new service.
+   Covers are files on the existing data volume (`ig-covers/`), served at
+   `/media/ig-covers/…`.
+4. **First run.** The scheduled sync picks up new posts within about 15 minutes
+   and backfills account days from yesterday backward. A Full Backfill from
+   My Content still only pulls **posts** (respecting `ANALYTICS_MIN_DATE`); it
+   does not invent historical per-post checkpoints. Run one sync after
+   reconnect so covers and comments for posts already in the database get saved
+   while the CDN URLs still work.
+
+`reels_skip_rate` and the watch-time fields are also described on the MCP tools
+themselves (`list_posts`, `get_post`).
+
+## Login and the MCP connector
+
+The web app signs in with `AUTH_USERNAME` + `AUTH_PASSWORD`. If `AUTH_USERNAME` is unset the
+backend only checks the password (and logs a warning), so adding the username is not a breaking
+change. Login sessions are stored in `sessions.sqlite` on the data volume, so a restart or deploy
+doesn't sign you out. They last 30 days, and changing `SESSION_SECRET` signs everyone out.
+
+The MCP server accepts two kinds of bearer token on `/mcp`:
+
+- **Static:** `MCP_AUTH_TOKEN` (Claude Code, curl).
+- **OAuth:** for Claude.ai / Claude Desktop custom connectors. Add a connector with the URL
+  `<MCP_PUBLIC_URL>/mcp` and no client ID. Claude registers itself and opens the browser:
+  - With `VINSPO_APP_URL` set on the mcp container, you land on the app's `/mcp-authorize` page.
+    Already signed in → click **Approve**. Not signed in → the normal app login, then Approve.
+    The backend signs the approval with a key derived from `MCP_AUTH_TOKEN`, so it needs
+    `MCP_AUTH_TOKEN` and `MCP_PUBLIC_URL` too.
+  - Without it, the MCP server shows its own username/password form (`AUTH_USERNAME` /
+    `AUTH_PASSWORD` on the mcp container; `MCP_AUTH_TOKEN` as the password if those are unset).
+
+OAuth state is stateless (HMAC-signed client IDs, codes and tokens, key derived from
+`MCP_AUTH_TOKEN`), so connectors keep working across restarts and deploys. Access tokens last a
+day and refresh silently for up to a year. Changing `MCP_AUTH_TOKEN` signs every client out.
+
 ## How downloads are throttled
 
 Everything that talks to a platform goes through `backend/src/services/platformGuard.js`:
