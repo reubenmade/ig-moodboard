@@ -56,7 +56,8 @@ router.get('/posts', async (req, res) => {
       manifestStatus: manifest?.status || null,
       title: manifest?.title || null,
       heroFrame: hero?.frameFile || null,
-      thumbnailUrl: post.thumbnail_url,
+      thumbnailUrl: post.thumbnail_path ? `/media/${post.thumbnail_path}` : post.thumbnail_url,
+      coverFile: post.thumbnail_path || null,
     };
   }));
 

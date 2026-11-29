@@ -2,12 +2,15 @@ import Database from 'better-sqlite3';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { mkdirSync } from 'fs';
+import { enrichMediaMetrics } from './igInsights.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = join(__dirname, '../../data');
+const DATA_DIR = process.env.DB_PATH
+  ? dirname(process.env.DB_PATH)
+  : join(__dirname, '../../data');
 mkdirSync(DATA_DIR, { recursive: true });
 
-const db = new Database(join(DATA_DIR, 'db.sqlite'));
+const db = new Database(process.env.DB_PATH || join(DATA_DIR, 'db.sqlite'));
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
@@ -194,6 +197,45 @@ export function deleteApiKey(id) {
     db.exec(`ALTER TABLE meta_connection ADD COLUMN token_error TEXT`);
   }
 }
+
+// Additive insight columns. Old rows stay valid; new fields are nullable.
+function addColumn(table, column, type) {
+  const cols = db.pragma(`table_info(${table})`).map((c) => c.name);
+  if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+}
+addColumn('ig_media', 'duration_seconds', 'REAL');
+addColumn('ig_media', 'thumbnail_path', 'TEXT');
+addColumn('ig_media', 'thumbnail_checked_at', 'TEXT');
+addColumn('ig_media', 'comments_synced_at', 'TEXT');
+addColumn('ig_media', 'comments_error', 'TEXT');
+addColumn('ig_media_insights', 'checkpoint', 'TEXT');
+addColumn('ig_media_insights', 'missed_checkpoints', 'TEXT');
+addColumn('ig_media_insights', 'checkpoint_late', 'INTEGER');
+addColumn('ig_account_insights', 'period_end', 'TEXT');
+addColumn('ig_account_insights', 'recorded_at', 'TEXT');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS ig_comments (
+    id TEXT PRIMARY KEY,
+    media_id TEXT NOT NULL,
+    parent_id TEXT,
+    username TEXT,
+    text TEXT,
+    like_count INTEGER,
+    commented_at TEXT,
+    fetched_at TEXT NOT NULL,
+    FOREIGN KEY (media_id) REFERENCES ig_media(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS ig_comments_by_media ON ig_comments(media_id, commented_at);
+
+  CREATE TABLE IF NOT EXISTS ig_sync_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS ig_account_insights_by_period ON ig_account_insights(period_end);
+`);
 
 // --- Accounts ---
 
@@ -433,7 +475,7 @@ export function deleteMetaConnection() {
 
 // --- IG media + insights ---
 
-export function upsertIgMedia({ id, account_id, manifest_id, permalink, caption, media_type, media_product_type, posted_at, thumbnail_url }) {
+export function upsertIgMedia({ id, account_id, manifest_id, permalink, caption, media_type, media_product_type, posted_at, thumbnail_url, duration_seconds }) {
   const now = new Date().toISOString();
   const existing = db.prepare('SELECT id FROM ig_media WHERE id = ?').get(id);
   if (existing) {
@@ -447,14 +489,15 @@ export function upsertIgMedia({ id, account_id, manifest_id, permalink, caption,
         media_product_type = COALESCE(?, media_product_type),
         posted_at = COALESCE(?, posted_at),
         thumbnail_url = COALESCE(?, thumbnail_url),
+        duration_seconds = COALESCE(?, duration_seconds),
         updated_at = ?
       WHERE id = ?
-    `).run(account_id || null, manifest_id || null, permalink || null, caption || null, media_type || null, media_product_type || null, posted_at || null, thumbnail_url || null, now, id);
+    `).run(account_id || null, manifest_id || null, permalink || null, caption || null, media_type || null, media_product_type || null, posted_at || null, thumbnail_url || null, duration_seconds ?? null, now, id);
   } else {
     db.prepare(`
-      INSERT INTO ig_media (id, account_id, manifest_id, permalink, caption, media_type, media_product_type, posted_at, thumbnail_url, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, account_id || null, manifest_id || null, permalink || null, caption || null, media_type || null, media_product_type || null, posted_at || null, thumbnail_url || null, now, now);
+      INSERT INTO ig_media (id, account_id, manifest_id, permalink, caption, media_type, media_product_type, posted_at, thumbnail_url, duration_seconds, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, account_id || null, manifest_id || null, permalink || null, caption || null, media_type || null, media_product_type || null, posted_at || null, thumbnail_url || null, duration_seconds ?? null, now, now);
   }
   return db.prepare('SELECT * FROM ig_media WHERE id = ?').get(id);
 }
@@ -463,29 +506,161 @@ export function setIgMediaManifestId(id, manifestId) {
   db.prepare('UPDATE ig_media SET manifest_id = ?, updated_at = ? WHERE id = ?').run(manifestId, new Date().toISOString(), id);
 }
 
+export function setIgMediaDuration(id, durationSeconds) {
+  if (durationSeconds == null || Number.isNaN(Number(durationSeconds))) return;
+  db.prepare('UPDATE ig_media SET duration_seconds = ?, updated_at = ? WHERE id = ?')
+    .run(Number(durationSeconds), new Date().toISOString(), id);
+}
+
+export function setIgMediaDurationByManifest(manifestId, durationSeconds) {
+  if (!manifestId || durationSeconds == null || Number.isNaN(Number(durationSeconds))) return;
+  db.prepare('UPDATE ig_media SET duration_seconds = ?, updated_at = ? WHERE manifest_id = ?')
+    .run(Number(durationSeconds), new Date().toISOString(), manifestId);
+}
+
+export function setIgMediaThumbnailPath(id, thumbnailPath) {
+  const now = new Date().toISOString();
+  db.prepare('UPDATE ig_media SET thumbnail_path = ?, thumbnail_checked_at = ?, updated_at = ? WHERE id = ?')
+    .run(thumbnailPath, now, now, id);
+}
+
+export function markThumbnailChecked(id) {
+  const now = new Date().toISOString();
+  db.prepare('UPDATE ig_media SET thumbnail_checked_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
+}
+
+export function listMediaNeedingCovers(limit, olderThanIso) {
+  return db.prepare(`
+    SELECT id, thumbnail_url, media_type FROM ig_media
+    WHERE thumbnail_path IS NULL
+      AND (thumbnail_checked_at IS NULL OR thumbnail_checked_at < ?)
+    ORDER BY posted_at DESC
+    LIMIT ?
+  `).all(olderThanIso, limit);
+}
+
+export function listMediaNeedingComments(limit, olderThanIso) {
+  return db.prepare(`
+    SELECT id, media_product_type FROM ig_media
+    WHERE comments_synced_at IS NULL OR comments_synced_at < ?
+    ORDER BY posted_at DESC
+    LIMIT ?
+  `).all(olderThanIso, limit);
+}
+
+export function listMediaMissingDuration(limit) {
+  return db.prepare(`
+    SELECT id, manifest_id FROM ig_media
+    WHERE duration_seconds IS NULL AND manifest_id IS NOT NULL
+    LIMIT ?
+  `).all(limit);
+}
+
+export function replaceMediaComments(mediaId, comments) {
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    db.prepare('DELETE FROM ig_comments WHERE media_id = ?').run(mediaId);
+    const ins = db.prepare(`
+      INSERT INTO ig_comments (id, media_id, parent_id, username, text, like_count, commented_at, fetched_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const c of comments) {
+      if (!c.id) continue;
+      ins.run(c.id, mediaId, c.parent_id || null, c.username || null, c.text || '', c.like_count ?? null, c.commented_at || null, now);
+    }
+    db.prepare('UPDATE ig_media SET comments_synced_at = ?, comments_error = NULL, updated_at = ? WHERE id = ?')
+      .run(now, now, mediaId);
+  });
+  tx();
+}
+
+export function clearCommentSyncErrors() {
+  db.prepare(`UPDATE ig_media SET comments_synced_at = NULL, comments_error = NULL, updated_at = ? WHERE comments_error IS NOT NULL`)
+    .run(new Date().toISOString());
+  setSyncState('comments_blocked', '0');
+}
+
+export function setMediaCommentsError(mediaId, message) {
+  const now = new Date().toISOString();
+  db.prepare('UPDATE ig_media SET comments_error = ?, comments_synced_at = ?, updated_at = ? WHERE id = ?')
+    .run(message, now, now, mediaId);
+}
+
+// One missing scope applies to every post. Stamp them all so get_post can say
+// why comment text is empty, without a Graph call per media id.
+export function markAllCommentsBlocked(message) {
+  const now = new Date().toISOString();
+  db.prepare(`
+    UPDATE ig_media
+    SET comments_error = ?, comments_synced_at = ?, updated_at = ?
+    WHERE comments_synced_at IS NULL OR comments_error IS NOT NULL
+  `).run(message, now, now);
+}
+
+export function listMediaComments(mediaId) {
+  return db.prepare(`
+    SELECT id, parent_id, username, text, like_count, commented_at
+    FROM ig_comments WHERE media_id = ? ORDER BY commented_at ASC
+  `).all(mediaId);
+}
+
 export function getIgMediaByManifestId(manifestId) {
   return db.prepare('SELECT * FROM ig_media WHERE manifest_id = ?').get(manifestId);
 }
 
-export function insertMediaInsightSnapshot(mediaId, metrics) {
+export function insertMediaInsightSnapshot(mediaId, metrics, { checkpoint = null, missed = null, late = false } = {}) {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare('INSERT INTO ig_media_insights (id, media_id, fetched_at, metrics) VALUES (?, ?, ?, ?)')
-    .run(id, mediaId, now, JSON.stringify(metrics));
+  db.prepare(`
+    INSERT INTO ig_media_insights (id, media_id, fetched_at, metrics, checkpoint, missed_checkpoints, checkpoint_late)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    mediaId,
+    now,
+    JSON.stringify(enrichMediaMetrics(metrics)),
+    checkpoint,
+    missed && missed.length ? JSON.stringify(missed) : null,
+    late ? 1 : 0,
+  );
   return id;
 }
 
 export function getMediaInsightHistory(mediaId) {
-  return db.prepare('SELECT fetched_at, metrics FROM ig_media_insights WHERE media_id = ? ORDER BY fetched_at ASC')
+  return db.prepare('SELECT fetched_at, metrics, checkpoint, missed_checkpoints, checkpoint_late FROM ig_media_insights WHERE media_id = ? ORDER BY fetched_at ASC')
     .all(mediaId)
-    .map((r) => ({ fetchedAt: r.fetched_at, metrics: JSON.parse(r.metrics) }));
+    .map(mapInsightRow);
+}
+
+function mapInsightRow(r) {
+  let missed = [];
+  if (r.missed_checkpoints) {
+    try { missed = JSON.parse(r.missed_checkpoints); } catch { missed = []; }
+  }
+  return {
+    fetchedAt: r.fetched_at,
+    checkpoint: r.checkpoint || null,
+    missedCheckpoints: missed,
+    late: !!r.checkpoint_late,
+    metrics: enrichMediaMetrics(JSON.parse(r.metrics)),
+  };
 }
 
 const MEDIA_SORT_METRICS = new Set([
   'reach', 'views', 'likes', 'comments', 'shares', 'saved', 'total_interactions',
   'follows', 'profile_visits', 'reposts', 'ig_reels_avg_watch_time',
   'ig_reels_video_view_total_time', 'reels_skip_rate',
+  'ig_reels_avg_watch_time_seconds', 'ig_reels_video_view_total_time_seconds',
+  'ig_reels_avg_watch_time_ms', 'ig_reels_video_view_total_time_ms',
 ]);
+
+// Seconds are raw/1000, so ordering by the raw millisecond field matches.
+const SORT_JSON_KEY = {
+  ig_reels_avg_watch_time_seconds: 'ig_reels_avg_watch_time',
+  ig_reels_avg_watch_time_ms: 'ig_reels_avg_watch_time',
+  ig_reels_video_view_total_time_seconds: 'ig_reels_video_view_total_time',
+  ig_reels_video_view_total_time_ms: 'ig_reels_video_view_total_time',
+};
 
 export function listIgMediaWithLatestInsights({ accountId, sortBy, order = 'desc', mediaType, dateFrom, dateTo, limit } = {}) {
   const params = [];
@@ -506,7 +681,8 @@ export function listIgMediaWithLatestInsights({ accountId, sortBy, order = 'desc
 
   const dir = order === 'asc' ? 'ASC' : 'DESC';
   if (sortBy && MEDIA_SORT_METRICS.has(sortBy)) {
-    sql += ` ORDER BY json_extract(latest.metrics, '$.${sortBy}') ${dir}`;
+    const key = SORT_JSON_KEY[sortBy] || sortBy;
+    sql += ` ORDER BY json_extract(latest.metrics, '$.${key}') ${dir}`;
   } else {
     sql += ` ORDER BY m.posted_at ${dir}`;
   }
@@ -514,8 +690,27 @@ export function listIgMediaWithLatestInsights({ accountId, sortBy, order = 'desc
 
   return db.prepare(sql).all(...params).map((row) => ({
     ...row,
-    latestMetrics: row.latest_metrics ? JSON.parse(row.latest_metrics) : null,
+    latestMetrics: row.latest_metrics ? enrichMediaMetrics(JSON.parse(row.latest_metrics)) : null,
   }));
+}
+
+export function listRecentIgMedia(sinceIso) {
+  return db.prepare(`
+    SELECT id, media_type, media_product_type, posted_at, manifest_id, thumbnail_url, thumbnail_path,
+           duration_seconds, permalink
+    FROM ig_media
+    WHERE posted_at IS NOT NULL AND posted_at >= ?
+    ORDER BY posted_at DESC
+  `).all(sinceIso);
+}
+
+export function listSnapshotMarkers(sinceIso) {
+  return db.prepare(`
+    SELECT i.media_id AS mediaId, i.fetched_at AS fetchedAt, i.checkpoint
+    FROM ig_media_insights i
+    JOIN ig_media m ON m.id = i.media_id
+    WHERE m.posted_at >= ?
+  `).all(sinceIso);
 }
 
 export function getIgMedia(id) {
@@ -531,17 +726,52 @@ export function listAllIgMediaIds(accountId) {
 export function insertAccountInsightSnapshot(metrics) {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare('INSERT INTO ig_account_insights (id, fetched_at, metrics) VALUES (?, ?, ?)').run(id, now, JSON.stringify(metrics));
+  db.prepare('INSERT INTO ig_account_insights (id, fetched_at, recorded_at, metrics) VALUES (?, ?, ?, ?)')
+    .run(id, now, now, JSON.stringify(metrics));
   return id;
+}
+
+// One row per UTC day. `metrics` is merged into any row already stored for that
+// day so a later breakdown fetch does not drop reach from an earlier call.
+// fetched_at is the day (YYYY-MM-DD) so existing date filters keep working.
+export function upsertAccountInsightDay(periodEnd, metricsPatch, recordedAt = new Date().toISOString()) {
+  const existing = db.prepare('SELECT id, metrics FROM ig_account_insights WHERE period_end = ?').get(periodEnd);
+  if (existing) {
+    const merged = { ...JSON.parse(existing.metrics), ...metricsPatch };
+    db.prepare('UPDATE ig_account_insights SET metrics = ?, recorded_at = ?, fetched_at = ? WHERE id = ?')
+      .run(JSON.stringify(merged), recordedAt, periodEnd, existing.id);
+    return existing.id;
+  }
+  const id = crypto.randomUUID();
+  db.prepare('INSERT INTO ig_account_insights (id, fetched_at, period_end, recorded_at, metrics) VALUES (?, ?, ?, ?, ?)')
+    .run(id, periodEnd, periodEnd, recordedAt, JSON.stringify(metricsPatch));
+  return id;
+}
+
+export function getSyncState(key) {
+  return db.prepare('SELECT value FROM ig_sync_state WHERE key = ?').get(key)?.value ?? null;
+}
+
+export function setSyncState(key, value) {
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO ig_sync_state (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(key, value, now);
 }
 
 export function listAccountInsights({ dateFrom, dateTo } = {}) {
   const params = [];
-  let sql = 'SELECT fetched_at, metrics FROM ig_account_insights WHERE 1=1';
+  let sql = 'SELECT fetched_at, period_end, recorded_at, metrics FROM ig_account_insights WHERE 1=1';
   if (dateFrom) { sql += ' AND fetched_at >= ?'; params.push(dateFrom); }
   if (dateTo) { sql += ' AND fetched_at <= ?'; params.push(dateTo); }
   sql += ' ORDER BY fetched_at ASC';
-  return db.prepare(sql).all(...params).map((r) => ({ fetchedAt: r.fetched_at, metrics: JSON.parse(r.metrics) }));
+  return db.prepare(sql).all(...params).map((r) => ({
+    fetchedAt: r.fetched_at,
+    periodEnd: r.period_end || null,
+    recordedAt: r.recorded_at || null,
+    metrics: JSON.parse(r.metrics),
+  }));
 }
 
 export default db;

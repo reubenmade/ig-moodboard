@@ -18,6 +18,7 @@ import apiKeysRouter from './routes/apiKeys.js';
 import quickAddRouter from './routes/quickAdd.js';
 import { requireAuth, requireSessionOrApiKey } from './middleware/auth.js';
 import { scheduleMetaRefresh } from './services/metaSync.js';
+import { coversDir } from './services/covers.js';
 
 // Initialise DB (side-effect import creates tables)
 import './services/db.js';
@@ -61,6 +62,9 @@ app.use('/api/quick-add', requireSessionOrApiKey, quickAddRouter);
 app.use('/api', requireAuth);
 app.use('/media', requireAuth);
 
+// Covers are copied off the Instagram CDN (those URLs expire). Mount this
+// before the general /media static so /media/ig-covers/* is the data-volume copy.
+app.use('/media/ig-covers', express.static(coversDir()));
 app.use('/media', express.static(VIDEOS_DIR));
 
 app.use('/api/videos/import-bookmarks', importBookmarksRouter);
