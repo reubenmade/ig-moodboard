@@ -16,7 +16,8 @@ import metaRouter from './routes/meta.js';
 import analyticsRouter from './routes/analytics.js';
 import apiKeysRouter from './routes/apiKeys.js';
 import quickAddRouter from './routes/quickAdd.js';
-import { requireAuth, requireSessionOrApiKey } from './middleware/auth.js';
+import referencesRouter from './routes/references.js';
+import { requireAuth, requireSessionOrApiKey, requireSessionOrInternal } from './middleware/auth.js';
 import { scheduleMetaRefresh } from './services/metaSync.js';
 
 // Initialise DB (side-effect import creates tables)
@@ -56,6 +57,11 @@ app.use('/api/share', shareRouter);
 
 // Share-sheet endpoint: accepts an API key as well as a session
 app.use('/api/quick-add', requireSessionOrApiKey, quickAddRouter);
+
+// Reference saves: the browser uses the session, the MCP server uses the
+// internal bearer stored in the database. Mounted before the global session
+// gate so that bearer is actually consulted.
+app.use('/api/references', requireSessionOrInternal, referencesRouter);
 
 // Everything else requires authentication
 app.use('/api', requireAuth);

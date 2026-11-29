@@ -417,6 +417,89 @@ export async function listAnalyticsPosts({ sortBy, order, mediaType, dateFrom, d
   return res.json();
 }
 
+// --- Reference saves (other accounts; not the main video library) ---
+
+function referenceQuery(params) {
+  const usp = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') usp.set(key, String(value));
+  }
+  const text = usp.toString();
+  return text ? `?${text}` : '';
+}
+
+export async function listReferences({ tag, platform, includeHidden, limit } = {}) {
+  const res = await fetch(`${BASE}/references${referenceQuery({
+    tag, platform, includeHidden: includeHidden ? '1' : undefined, limit,
+  })}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || 'Failed to list references');
+  }
+  return res.json();
+}
+
+export async function searchReferences({ q, tag, includeHidden, limit } = {}) {
+  const res = await fetch(`${BASE}/references/search${referenceQuery({
+    q, tag, includeHidden: includeHidden ? '1' : undefined, limit,
+  })}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || 'Failed to search references');
+  }
+  return res.json();
+}
+
+export async function getReference(id) {
+  const res = await fetch(`${BASE}/references/${id}`);
+  if (!res.ok) throw new Error('Failed to load reference');
+  return res.json();
+}
+
+export async function saveReference(data) {
+  const res = await fetch(`${BASE}/references`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || 'Failed to save reference');
+  return body;
+}
+
+export async function updateReference(id, data) {
+  const res = await fetch(`${BASE}/references/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || 'Failed to update reference');
+  return body;
+}
+
+export async function tagReference(id, { add, remove }) {
+  const res = await fetch(`${BASE}/references/${id}/tags`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ add, remove }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || 'Failed to update tags');
+  return body;
+}
+
+export async function setHiddenReferenceTags({ hide, unhide }) {
+  const res = await fetch(`${BASE}/references/settings`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hide, unhide }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || 'Failed to update hidden tags');
+  return body;
+}
+
 export async function getAnalyticsTrend({ dateFrom, dateTo } = {}) {
   const params = new URLSearchParams();
   if (dateFrom) params.set('dateFrom', dateFrom);

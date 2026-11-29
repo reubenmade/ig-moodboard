@@ -54,15 +54,19 @@ async function processVideo(id, url, retryCount, options) {
       const uploaderUsername = meta.uploaderUsername || accountInfo?.username || null;
       if (uploaderUsername) {
         const platform = accountInfo?.platform || manifest.platform;
-        const acct = upsertAccount({
-          username: uploaderUsername,
-          display_name: meta.uploaderDisplayName,
-          ig_username: platform === 'instagram' ? uploaderUsername : undefined,
-          tt_username: platform === 'tiktok' ? uploaderUsername : undefined,
-          ig_user_id: platform === 'instagram' ? (meta.uploaderUserId || undefined) : undefined,
-          avatar_url: null,
-        });
-        manifest.accountId = acct.id;
+        // Reference saves must not create Accounts rows — those are Reuben's
+        // creator list, and a scouting pass would fill it with other people.
+        if (!manifest.isReference) {
+          const acct = upsertAccount({
+            username: uploaderUsername,
+            display_name: meta.uploaderDisplayName,
+            ig_username: platform === 'instagram' ? uploaderUsername : undefined,
+            tt_username: platform === 'tiktok' ? uploaderUsername : undefined,
+            ig_user_id: platform === 'instagram' ? (meta.uploaderUserId || undefined) : undefined,
+            avatar_url: null,
+          });
+          manifest.accountId = acct.id;
+        }
         manifest.accountUsername = uploaderUsername;
         manifest.accountDisplayName = meta.uploaderDisplayName;
       }

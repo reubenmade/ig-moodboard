@@ -54,6 +54,7 @@ export default function TagInput({ tags = [], onChange, dark = false }) {
         >
           {tag}
           <button
+            type="button"
             onClick={() => remove(tag)}
             style={{
               background: 'none',

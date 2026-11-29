@@ -244,9 +244,14 @@ router.post('/refresh-all-stats', async (req, res) => {
   res.json({ total: targets.length, queued: targets.length });
 });
 
+/** Reference examples live on /references. They are not part of the moodboard. */
+export function includeInLibrary(manifest) {
+  return !manifest?.isReference;
+}
+
 // GET /api/videos — list all
 router.get('/', async (req, res) => {
-  const manifests = await listManifests();
+  const manifests = (await listManifests()).filter(includeInLibrary);
   const inNoteSet = getVideoIdsInNotes();
   const summaries = manifests.map(({ shots, ...rest }) => ({
     ...rest,
@@ -265,7 +270,7 @@ router.get('/', async (req, res) => {
 // GET /api/videos/search?q= — search by title, username, annotation content
 router.get('/search', async (req, res) => {
   const q = (req.query.q || '').toLowerCase().trim();
-  const manifests = await listManifests();
+  const manifests = (await listManifests()).filter(includeInLibrary);
   const results = manifests
     .filter((m) => {
       if (!q) return true;

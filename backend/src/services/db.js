@@ -1,15 +1,20 @@
 import Database from 'better-sqlite3';
+import { randomBytes } from 'crypto';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { mkdirSync } from 'fs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = join(__dirname, '../../data');
-mkdirSync(DATA_DIR, { recursive: true });
+// DB_PATH lets tests and the MCP container share one file. Unset, this is the
+// same backend/data/db.sqlite path the server has always used.
+const DB_FILE = process.env.DB_PATH || join(DATA_DIR, 'db.sqlite');
+mkdirSync(dirname(DB_FILE), { recursive: true });
 
-const db = new Database(join(DATA_DIR, 'db.sqlite'));
+const db = new Database(DB_FILE);
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
+db.pragma('busy_timeout = 5000');
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS accounts (
@@ -543,5 +548,77 @@ export function listAccountInsights({ dateFrom, dateTo } = {}) {
   sql += ' ORDER BY fetched_at ASC';
   return db.prepare(sql).all(...params).map((r) => ({ fetchedAt: r.fetched_at, metrics: JSON.parse(r.metrics) }));
 }
+
+// Reference posts saved from other accounts (brand-deal scouting). Kept out of
+// the moodboard library. Additive so a rollback still starts against this file.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS external_saves (
+    id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL,
+    url TEXT NOT NULL,
+    normalized_url TEXT NOT NULL,
+    canonical_id TEXT,
+    creator_handle TEXT,
+    caption TEXT,
+    title TEXT,
+    thumbnail_url TEXT,
+    metrics TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'url_only',
+    metadata_error TEXT,
+    manifest_id TEXT,
+    transcript TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS external_saves_normalized_url ON external_saves(normalized_url);
+  CREATE INDEX IF NOT EXISTS external_saves_canonical ON external_saves(canonical_id);
+
+  CREATE TABLE IF NOT EXISTS external_save_tags (
+    save_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (save_id, tag),
+    FOREIGN KEY (save_id) REFERENCES external_saves(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS external_save_tags_by_tag ON external_save_tags(tag);
+`);
+
+// Shared secret the MCP server reads from this database and sends back as a
+// bearer token. Generated once so saving a reference does not need a new env var.
+function ensureInternalApiToken() {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key = 'internal_api_token'").get();
+  if (row?.value) return row.value;
+  const token = randomBytes(32).toString('hex');
+  const now = new Date().toISOString();
+  db.prepare('INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)').run('internal_api_token', token, now);
+  return token;
+}
+
+export function getInternalApiToken() {
+  return ensureInternalApiToken();
+}
+
+export function getAppSetting(key) {
+  return db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key)?.value ?? null;
+}
+
+export function setAppSetting(key, value) {
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(key, value, now);
+}
+
+ensureInternalApiToken();
 
 export default db;

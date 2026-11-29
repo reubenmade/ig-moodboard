@@ -89,9 +89,14 @@ function runProcess(cmd, args) {
 
 export function platformForUrl(url) {
   if (!url) return null;
+  let host = '';
+  try { host = new URL(url).hostname.replace(/^www\./, '').toLowerCase(); } catch { /* not a URL */ }
+  if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com' || host === 'youtu.be') return 'youtube';
+  if (host === 'x.com' || host === 'twitter.com' || host === 'mobile.twitter.com' || host === 'mobile.x.com') return 'x';
+  if (host === 'instagr.am') return 'instagram';
   if (url.includes('tiktok.com')) return 'tiktok';
   if (url.includes('instagram.com')) return 'instagram';
-  if (url.includes('facebook.com')) return 'facebook';
+  if (url.includes('facebook.com') || url.includes('fb.watch')) return 'facebook';
   return null;
 }
 
@@ -302,6 +307,7 @@ export async function getVideoMetadata(url) {
         ...cookieArgs,
         '--dump-json',
         '--skip-download',
+        '--socket-timeout', '20',
         ...playlistArgs,
         url,
       ])
